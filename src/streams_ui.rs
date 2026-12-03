@@ -330,6 +330,35 @@ impl StreamsUi {
         self.player_rect = None;
     }
 
+    /// Keep the provider player alive across a stream, POV or tab change.
+    /// Building a WebView2 player blocks the UI thread until its browser is
+    /// ready, so a reusable player is paused and hidden here, then navigated
+    /// to the next stream (see `update_primary_player`) instead of rebuilt.
+    /// Microsoft's WebView2 guidance: reuse one environment and its views
+    /// rather than creating new ones.
+    fn park_player(&mut self) {
+        self.comparison = None;
+        self.review.set_comparing(false);
+        if let Some(player) = self
+            .player
+            .as_mut()
+            .filter(|player| player.can_reuse_for_replay())
+        {
+            let _ = player.command(crate::stream_player::PlaybackCommand::Pause);
+            player.set_visible(false);
+            self.player_switch_pending = true;
+        } else {
+            self.player = None;
+            self.player_switch_pending = false;
+        }
+        self.player_work = None;
+        self.player_preparing_since = None;
+        self.player_attempted = false;
+        self.player_retries = 0;
+        self.player_retry_at = None;
+        self.player_rect = None;
+    }
+
     fn leave_unavailable_comparison(&mut self) {
         if self
             .comparison
@@ -608,7 +637,7 @@ impl StreamsUi {
                     comparison.primary_changed();
                 }
             } else {
-                self.stop_player();
+                self.park_player();
             }
         }
         self.finish_recording_review();
@@ -1148,7 +1177,7 @@ impl StreamsUi {
                         );
                     }
                     if let Some(stream) = chosen {
-                        self.stop_player();
+                        self.park_player();
                         self.player_error = None;
                         self.focused = Some((stream.user_id.clone(), stream.name.clone()));
                         self.selected = Some(stream);
@@ -1157,7 +1186,7 @@ impl StreamsUi {
                     ui.separator();
                     ui.add_space(10.0);
                     if self.review.draw_pulls(ui, true).is_some() {
-                        self.stop_player();
+                        self.park_player();
                     }
                 },
             );
@@ -1212,7 +1241,7 @@ impl StreamsUi {
                                     )
                                     .clicked()
                                 {
-                                    self.stop_player();
+                                    self.park_player();
                                     self.player_error = None;
                                     self.selected = Some(platform.clone());
                                 }
@@ -1313,7 +1342,7 @@ impl StreamsUi {
                             });
                         });
                     if review_changed {
-                        self.stop_player();
+                        self.park_player();
                         self.player_rect = Some(rect);
                         self.player_error = None;
                     }
@@ -1361,7 +1390,7 @@ impl StreamsUi {
             self.focused = None;
             self.selected = None;
             self.notice = None;
-            self.stop_player();
+            self.park_player();
             if self.recordings_open {
                 self.start(ui.ctx(), Action::Recordings);
             }
@@ -1452,7 +1481,7 @@ impl StreamsUi {
     }
 
     fn open_recording(&mut self, vod: &Vod) {
-        self.stop_player();
+        self.park_player();
         self.selected = Some(vod.as_stream());
         self.focused = Some((vod.user_id.clone(), vod.name.clone()));
         self.recordings_open = false;
@@ -1892,8 +1921,18 @@ impl StreamsUi {
         ctx: &egui::Context,
         allowed: bool,
     ) -> bool {
-        if !allowed || self.recordings_open {
+        if !allowed {
             self.stop_player();
+            return false;
+        }
+        if self.recordings_open {
+            if self.player_switch_pending {
+                if let Some(player) = &self.player {
+                    player.set_visible(false);
+                }
+            } else if self.player.is_some() {
+                self.park_player();
+            }
             return false;
         }
         if self.review.active() && self.review.playback().is_none() {
@@ -1915,7 +1954,14 @@ impl StreamsUi {
             player.set_visible(!self.player_switch_pending);
         }
         let Some(rect) = self.player_rect else {
-            self.stop_player();
+            // Nothing selected: a parked player stays hidden for the next stream.
+            if self.player_switch_pending {
+                if let Some(player) = &self.player {
+                    player.set_visible(false);
+                }
+            } else {
+                self.stop_player();
+            }
             return false;
         };
         if let Some(at) = self.player_retry_at {
