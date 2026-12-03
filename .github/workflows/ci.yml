@@ -8,9 +8,6 @@ name: CI
 
 on:
   pull_request:
-  push:
-    branches:
-      - 'ci/**'
   workflow_dispatch:
     inputs:
       windows_binaries:
