@@ -646,11 +646,12 @@ impl StreamPlayer {
         if !self.can_reuse_for_url(value) {
             return Err("This recording needs a new player.".into());
         }
+        // A live stream has no replay position: navigate the same view and let
+        // the provider start playback, exactly as a freshly built player does.
         let target = url
             .query_pairs()
             .find(|(key, _)| key == "at")
-            .and_then(|(_, value)| value.parse::<f64>().ok())
-            .ok_or("The recording has no replay position.")?;
+            .and_then(|(_, value)| value.parse::<f64>().ok());
         let resume = !url
             .query_pairs()
             .any(|(key, value)| key == "paused" && value == "1");
@@ -675,7 +676,7 @@ impl StreamPlayer {
                     && identity(&previous).1.is_some()
                     && identity(&previous) == identity(&url)
             });
-        if same_video {
+        if let (true, Some(target)) = (same_video, target) {
             return self.command(if resume {
                 PlaybackCommand::Seek(target)
             } else {
@@ -725,8 +726,8 @@ impl StreamPlayer {
         self.state_pending = Arc::new(AtomicBool::new(false));
         self.last_state_poll = None;
         self.ready_since = None;
-        self.pending_seek = Some((target, resume, self.created));
-        self.pending_playback = Some((resume, self.created));
+        self.pending_seek = target.map(|target| (target, resume, self.created));
+        self.pending_playback = target.map(|_| (resume, self.created));
         self.command_retried = false;
         self.queued_command = Some(if resume {
             PlaybackCommand::Play
