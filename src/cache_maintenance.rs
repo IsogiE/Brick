@@ -134,9 +134,10 @@ fn remove_retired_profiles_in(root: &Path, now: SystemTime, still_idle: impl Fn(
             return;
         }
         let name = entry.file_name();
-        let retired = name
-            .to_str()
-            .is_some_and(|name| name.to_ascii_lowercase().starts_with("wv2profile_brickviewer"));
+        let retired = name.to_str().is_some_and(|name| {
+            name.to_ascii_lowercase()
+                .starts_with("wv2profile_brickviewer")
+        });
         let Ok(kind) = entry.file_type() else {
             continue;
         };
@@ -145,7 +146,9 @@ fn remove_retired_profiles_in(root: &Path, now: SystemTime, still_idle: impl Fn(
         let recent = entry
             .metadata()
             .and_then(|meta| meta.modified())
-            .map_or(true, |at| now.duration_since(at).unwrap_or_default() < MIN_PROFILE_AGE);
+            .map_or(true, |at| {
+                now.duration_since(at).unwrap_or_default() < MIN_PROFILE_AGE
+            });
         if retired && kind.is_dir() && !kind.is_symlink() && !recent {
             let _ = fs::remove_dir_all(entry.path());
         }
