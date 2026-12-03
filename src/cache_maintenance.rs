@@ -53,6 +53,8 @@ pub(crate) fn start() {
             .name("brick-cache-cleanup".into())
             .spawn(|| loop {
                 if browser_idle() {
+                    #[cfg(target_os = "windows")]
+                    remove_retired_profiles(SystemTime::now(), browser_idle);
                     clean(
                         &cache_roots(),
                         SystemTime::now(),
@@ -101,6 +103,57 @@ fn cache_roots() -> Vec<PathBuf> {
     }
     roots
 }
+
+/// Each provider context gets its own `BrickViewer<uuid>` profile, which is
+/// never reused. WebView2's `Profile.Delete()` only removes the folder when the
+/// browser exits cleanly, so retired profiles piled up (hundreds on one PC) and
+/// slowed every new player's browser start. Remove them only while no Brick
+/// browser holds this user data folder: Microsoft's guidance is to wait for
+/// the browser process to exit before deleting user data.
+#[cfg(target_os = "windows")]
+fn remove_retired_profiles(now: SystemTime, still_idle: impl Fn() -> bool) {
+    let Ok(root) = crate::stream_player::windows_profile::data_directory() else {
+        return;
+    };
+    remove_retired_profiles_in(&root.join("EBWebView"), now, still_idle);
+}
+
+#[cfg(target_os = "windows")]
+fn remove_retired_profiles_in(root: &Path, now: SystemTime, still_idle: impl Fn() -> bool) {
+    // A running browser keeps `lockfile` open; Windows refuses to delete it.
+    match fs::remove_file(root.join("lockfile")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten().take(MAX_ENTRIES) {
+        if !still_idle() {
+            return;
+        }
+        let name = entry.file_name();
+        let retired = name
+            .to_str()
+            .is_some_and(|name| name.to_ascii_lowercase().starts_with("wv2profile_brickviewer"));
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        // Never follow links; skip anything touched recently in case a new
+        // player is preparing it right now.
+        let recent = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .map_or(true, |at| now.duration_since(at).unwrap_or_default() < MIN_PROFILE_AGE);
+        if retired && kind.is_dir() && !kind.is_symlink() && !recent {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+const MIN_PROFILE_AGE: Duration = Duration::from_secs(10 * 60);
 
 #[cfg(not(target_os = "windows"))]
 fn cache_roots() -> Vec<PathBuf> {
@@ -290,6 +343,8 @@ fn clean(roots: &[PathBuf], now: SystemTime, policy: Policy, idle: impl Fn() -> 
 mod tests {
     use super::*;
     use std::fs::{File, FileTimes};
+    #[cfg(target_os = "windows")]
+    use std::os::windows::fs::OpenOptionsExt;
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
@@ -318,6 +373,34 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn retired_player_profiles_are_removed_only_while_the_browser_is_closed() {
+        let root = Fixture::new();
+        let retired = root.file("WV2Profile_brickviewer0123abcd/Network/Cookies", 4, 0);
+        let other = root.file("Default/Preferences", 4, 0);
+        let state = root.file("Local State", 4, 0);
+        let later = SystemTime::now() + Duration::from_secs(60 * 60);
+        // A just-created profile may belong to a player that is starting now.
+        remove_retired_profiles_in(&root.0, SystemTime::now(), || true);
+        assert!(retired.exists());
+        // A running browser holds the lock file open: nothing is touched.
+        let lock = root.file("lockfile", 0, 0);
+        let held = File::options()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lock)
+            .unwrap();
+        remove_retired_profiles_in(&root.0, later, || true);
+        assert!(retired.exists());
+        drop(held);
+        // Once the browser has exited, only retired viewer profiles go.
+        remove_retired_profiles_in(&root.0, later, || true);
+        assert!(!root.0.join("WV2Profile_brickviewer0123abcd").exists());
+        assert!(other.exists() && state.exists());
+    }
+
     fn policy() -> Policy {
         Policy {
             bytes: 20,
