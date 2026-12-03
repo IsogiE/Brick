@@ -81,11 +81,13 @@ jobs:
     - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
       with:
         toolchain: 1.98.1
-    - name: Cache checked Cargo registry downloads
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+    # Dependency builds and the installed cargo-packager binary are reused
+    # from the previous release. Only workflows on main can write caches that
+    # main restores; pull request caches are never visible here.
+    - name: Reuse dependency builds and tools from the previous release
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
-        path: ~/.cargo/registry/cache
-        key: cargo-registry-linux-${{ hashFiles('Cargo.lock') }}
+        shared-key: release-linux
     - name: Install Linux dependencies
       run: |
         # Brick does not use the runner's optional Chrome package repository.
@@ -190,11 +192,13 @@ jobs:
     - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
       with:
         toolchain: 1.98.1
-    - name: Cache checked Cargo registry downloads
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+    # Dependency builds and the installed cargo-packager binary are reused
+    # from the previous release. Only workflows on main can write caches that
+    # main restores; pull request caches are never visible here.
+    - name: Reuse dependency builds and tools from the previous release
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
-        path: ~/.cargo/registry/cache
-        key: cargo-registry-windows-${{ hashFiles('Cargo.lock') }}
+        shared-key: release-windows
     - name: Install Cargo Packager
       shell: bash
       run: cargo install cargo-packager --version 0.11.8 --locked
