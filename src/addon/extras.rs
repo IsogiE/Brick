@@ -22,8 +22,8 @@ use url::Url;
 
 use super::{
     addon_toc_matches_version, addons_dir_for_client, download_verified, ensure_sync_allowed,
-    fetch_signed_manifest, http_client, install_owned_folders, is_sha256_hex, record_log, sha256_hex,
-    validate_zip_path, Flavor, LogLevel, Settings, WowClient,
+    fetch_signed_manifest, http_client, install_owned_folders, is_sha256_hex, record_log,
+    sha256_hex, validate_zip_path, Flavor, LogLevel, Settings, WowClient,
 };
 
 const FEED_URL: &str =
@@ -1199,7 +1199,10 @@ mod tests {
         let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for folder in folders {
             writer
-                .start_file(format!("{folder}/{folder}.toc"), SimpleFileOptions::default())
+                .start_file(
+                    format!("{folder}/{folder}.toc"),
+                    SimpleFileOptions::default(),
+                )
                 .unwrap();
             writer
                 .write_all(format!("## Version: {version}\n").as_bytes())
@@ -1222,16 +1225,30 @@ mod tests {
         let first = ["Tool", "Tool_Media", "Tool_Old", "Tool_Swapped"];
         install_owned_folders("tool", &addons, "v1", &list(&first), &zip_of(&first, "v1")).unwrap();
         let other = ["Thing", "Thing_Extra"];
-        install_owned_folders("thing", &addons, "v5", &list(&other), &zip_of(&other, "v5")).unwrap();
+        install_owned_folders("thing", &addons, "v5", &list(&other), &zip_of(&other, "v5"))
+            .unwrap();
         assert!(addons.join("Tool_Old").is_dir());
         // something else has replaced this one since Brick installed it
         write_toc(&addons, "Tool_Swapped", "someone-elses");
 
         let second = ["Tool", "Tool_Media"];
-        install_owned_folders("tool", &addons, "v2", &list(&second), &zip_of(&second, "v2"))
-            .unwrap();
+        install_owned_folders(
+            "tool",
+            &addons,
+            "v2",
+            &list(&second),
+            &zip_of(&second, "v2"),
+        )
+        .unwrap();
         assert!(!addons.join("Tool_Old").exists());
-        for folder in ["Tool", "Tool_Media", "Tool_Swapped", "Tool_Other", "Thing", "Thing_Extra"] {
+        for folder in [
+            "Tool",
+            "Tool_Media",
+            "Tool_Swapped",
+            "Tool_Other",
+            "Thing",
+            "Thing_Extra",
+        ] {
             assert!(addons.join(folder).is_dir(), "{folder}");
         }
         assert!(addon_toc_matches_version(&addons, "Tool", "v2"));
@@ -1249,7 +1266,12 @@ mod tests {
         let addon = find("advancewigs").unwrap();
         let now = "v429.1 AdvanceWigs 30 (3378891)";
         let before = "v429.1 AdvanceWigs 29 (2475502)";
-        let shipped = ["BigWigs", "BigWigs_Core", "BigWigs_TheVenomousAbyss", "BigWigs_Worldcore"];
+        let shipped = [
+            "BigWigs",
+            "BigWigs_Core",
+            "BigWigs_TheVenomousAbyss",
+            "BigWigs_Worldcore",
+        ];
         for folder in shipped {
             write_toc(&addons, folder, now);
         }
@@ -1269,9 +1291,10 @@ mod tests {
         assert_eq!(removed.len(), 2);
         assert!(!addons.join("BigWigs_VenomousAbyss").exists());
         assert!(!addons.join("BigWigs_UnbindingofKithix").exists());
-        for folder in shipped
-            .iter()
-            .chain(&["BigWigs_Voice", "BigWigs_Nerubar", "AdvanceRaidTools"])
+        for folder in
+            shipped
+                .iter()
+                .chain(&["BigWigs_Voice", "BigWigs_Nerubar", "AdvanceRaidTools"])
         {
             assert!(addons.join(folder).is_dir(), "{folder}");
         }
@@ -1284,6 +1307,8 @@ mod tests {
         assert!(addons.join("BigWigs_VenomousAbyss").is_dir());
 
         // An addon without a folder prefix never removes anything.
-        assert!(remove_dropped_folders(std::slice::from_ref(&client), bugsack(), &entry).is_empty());
+        assert!(
+            remove_dropped_folders(std::slice::from_ref(&client), bugsack(), &entry).is_empty()
+        );
     }
 }

@@ -1542,7 +1542,11 @@ fn install_owned_folders(
                 == Some(dropped.as_str())
                 && !dropped.starts_with('.');
             let taken = record.iter().any(|(other, theirs)| {
-                other != owner && theirs.folders.iter().any(|f| f.eq_ignore_ascii_case(dropped))
+                other != owner
+                    && theirs
+                        .folders
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(dropped))
             });
             if !listed
                 && plain
