@@ -1,12 +1,13 @@
-# Releases itself: once every required check passes on main and the Cargo.toml
-# version is not yet published, this builds, signs and publishes that version.
+# Releases itself: on each push to main, if the Cargo.toml version is not yet
+# published and main's tree is exactly the tree that passed the required PR
+# checks, this checks advisories and runtimes, builds, signs, runs CodeQL and
+# publishes that version. Any other push exits after the plan job.
 name: Release
 'on':
-  workflow_run:
-    workflows: [CI, Security, CodeQL analysis]
-    types: [completed]
+  push:
     branches: [main]
   workflow_dispatch:
+permissions: {}
 concurrency:
   group: release
   cancel-in-progress: false
@@ -19,6 +20,7 @@ jobs:
     permissions:
       contents: read
       checks: read
+      pull-requests: read
     outputs:
       release: ${{ steps.plan.outputs.release }}
       version: ${{ steps.plan.outputs.version }}
@@ -27,21 +29,39 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         persist-credentials: false
-        ref: main
     - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
       with:
         node-version: 22.23.2
         package-manager-cache: false
-    - name: Decide whether main has an unpublished version
+    - name: Decide whether main has an unpublished, tested version
       id: plan
       env:
         GH_TOKEN: ${{ github.token }}
         BRICK_FEED_TOKEN: ${{ secrets.BRICK_RELEASE_TOKEN }}
       run: node scripts/plan-release.mjs
+    # The outside-world checks run once per release, not on every PR.
+    - name: Check Linux release runtime availability
+      if: steps.plan.outputs.release == 'true'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: node scripts/check-release-runtime.mjs
+    - name: Check for WebKitGTK releases and advisories
+      if: steps.plan.outputs.release == 'true'
+      run: node scripts/check-security-runtimes.mjs
+    - name: Check Rust security advisories
+      if: steps.plan.outputs.release == 'true'
+      run: |
+        set -euo pipefail
+        python3 scripts/verify-glib-backport.py
+        curl -sSLf --retry 3 -o "$RUNNER_TEMP/cargo-deny.tgz" \
+          https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
+        echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $RUNNER_TEMP/cargo-deny.tgz" | sha256sum -c -
+        tar -xzf "$RUNNER_TEMP/cargo-deny.tgz" -C "$RUNNER_TEMP" --strip-components=1 cargo-deny-0.20.2-x86_64-unknown-linux-musl/cargo-deny
+        "$RUNNER_TEMP/cargo-deny" check advisories
   build-linux:
     needs: plan
     if: needs.plan.outputs.release == 'true'
-    runs-on: ${{ fromJSON(vars.BRICK_RELEASE_LINUX_RUNNER || '"ubuntu-24.04"') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
       contents: read
@@ -56,20 +76,18 @@ jobs:
       with:
         node-version: 22.23.2
         package-manager-cache: false
-    - name: Check Linux release runtime availability
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: node scripts/check-release-runtime.mjs
     - name: Check Pacman recipe configuration
       run: python3 packaging/linux/check-pacman.py
     - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
       with:
         toolchain: 1.98.1
-    - name: Cache checked Cargo registry downloads
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+    # Dependency builds and the installed cargo-packager binary are reused
+    # from the previous release. Only workflows on main can write caches that
+    # main restores; pull request caches are never visible here.
+    - name: Reuse dependency builds and tools from the previous release
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
-        path: ~/.cargo/registry/cache
-        key: cargo-registry-linux-${{ hashFiles('Cargo.lock') }}
+        shared-key: release-linux
     - name: Install Linux dependencies
       run: |
         # Brick does not use the runner's optional Chrome package repository.
@@ -155,7 +173,7 @@ jobs:
   build-windows:
     needs: plan
     if: needs.plan.outputs.release == 'true'
-    runs-on: ${{ fromJSON(vars.BRICK_RELEASE_WINDOWS_RUNNER || '"windows-latest"') }}
+    runs-on: windows-latest
     timeout-minutes: 180
     permissions:
       contents: read
@@ -171,18 +189,16 @@ jobs:
       with:
         node-version: 22.23.2
         package-manager-cache: false
-    - name: Check Linux release runtime availability
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: node scripts/check-release-runtime.mjs
     - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
       with:
         toolchain: 1.98.1
-    - name: Cache checked Cargo registry downloads
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+    # Dependency builds and the installed cargo-packager binary are reused
+    # from the previous release. Only workflows on main can write caches that
+    # main restores; pull request caches are never visible here.
+    - name: Reuse dependency builds and tools from the previous release
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
-        path: ~/.cargo/registry/cache
-        key: cargo-registry-windows-${{ hashFiles('Cargo.lock') }}
+        shared-key: release-windows
     - name: Install Cargo Packager
       shell: bash
       run: cargo install cargo-packager --version 0.11.8 --locked
@@ -304,8 +320,15 @@ jobs:
         path: dist/packages/*-setup.exe
         if-no-files-found: error
         retention-days: 1
+  codeql:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    permissions:
+      contents: read
+      security-events: write
+    uses: ./.github/workflows/codeql.yml
   publish:
-    needs: [plan, build-linux, build-windows]
+    needs: [plan, build-linux, build-windows, codeql]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
@@ -313,6 +336,7 @@ jobs:
       contents: read
       actions: read
       checks: read
+      pull-requests: read
       security-events: read
       attestations: read
     steps:

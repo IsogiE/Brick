@@ -8,7 +8,8 @@ on:
         required: false
         default: 'main'
   schedule:
-    - cron: '*/5 * * * *'
+    # Hourly; run the workflow manually to publish an addon change at once.
+    - cron: '23 * * * *'
 
 concurrency:
   group: addon-feed

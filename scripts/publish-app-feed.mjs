@@ -4,6 +4,7 @@ import { closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync, read
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { checkTestedMerge, loadTestedMerge } from './release-gate.mjs';
 
 const trustedRoot = fileURLToPath(new URL('../', import.meta.url));
 let root = trustedRoot;
@@ -177,11 +178,13 @@ async function main() {
   checkReleaseRun(run, commit, process.env.GITHUB_RUN_ID);
   const mainBranch = api(`repos/${sourceRepo}/branches/main`);
   if (!mainBranch.protected || mainBranch.commit.sha !== commit) throw new Error('Only the current protected main commit may be released.');
-  const checks = api(`repos/${sourceRepo}/commits/${commit}/check-runs?per_page=100`).check_runs;
-  for (const name of ['ubuntu-22.04', 'windows-latest', 'Rust security advisories',
-    'Analyze (rust)', 'Analyze (c-cpp)', 'Analyze (javascript-typescript)', 'Analyze (python)', 'Analyze (actions)']) {
-    const latest = checks.filter(check => check.name === name && check.app?.id === 15368).sort((a, b) => b.id - a.id)[0];
-    if (latest?.conclusion !== 'success') throw new Error(`Required source check is missing: ${name}`);
+  const tested = checkTestedMerge(loadTestedMerge(api, commit));
+  if (!tested.ok) throw new Error(`Required source checks are missing: ${tested.reason}`);
+  // CodeQL runs inside this Release run; its results must be on main before the alert check.
+  const runJobs = api(`repos/${sourceRepo}/actions/runs/${values.run}/jobs?per_page=100`).jobs;
+  for (const language of ['actions', 'c-cpp', 'javascript-typescript', 'python', 'rust']) {
+    const job = runJobs.find(job => job.name === `codeql / Analyze (${language})`);
+    if (job?.conclusion !== 'success') throw new Error(`CodeQL analysis did not pass in this Release run: ${language}`);
   }
   const alerts = api(`repos/${sourceRepo}/code-scanning/alerts?state=open&ref=refs/heads/main&per_page=100`);
   if (!Array.isArray(alerts) || alerts.length) throw new Error('Main has unreviewed code scanning alerts; complete their security review first.');

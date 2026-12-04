@@ -1,8 +1,8 @@
 #!/bin/bash
 # Build a reusable runtime artifact separately from Brick release packaging.
 set -euo pipefail
-version=2.54.2
-sha256=a76345b391bef6211fb5ab6cfab2e86b285d18cda17cbb9ade595f1252b86065
+version=2.54.4
+sha256=de57254e61b024d60f2a17455c7bcee50722a118f2b623afa0ad42ad1d2c0b6d
 if [[ $(id -u) != 0 || $(dpkg --print-architecture) != amd64 ]]; then
   echo 'The runtime builder requires an amd64 Ubuntu build environment and root.' >&2
   exit 1

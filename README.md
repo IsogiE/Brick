@@ -1,7 +1,7 @@
 # Brick
 
 [![Release](https://img.shields.io/github/v/release/IsogiE/Brick-Releases?label=release)](https://github.com/IsogiE/Brick-Releases/releases/latest)
-[![Build](https://github.com/IsogiE/Brick/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/IsogiE/Brick/actions/workflows/ci.yml)
+[![Build](https://github.com/IsogiE/Brick/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/IsogiE/Brick/actions/workflows/release.yml)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-blue)
 [![License](https://img.shields.io/github/license/IsogiE/Brick)](LICENSE)
 [![Issues](https://img.shields.io/github/issues/IsogiE/Brick)](https://github.com/IsogiE/Brick/issues)
