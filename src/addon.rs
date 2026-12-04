@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     convert::TryInto,
     env,
     fs::{self, OpenOptions},
@@ -1505,12 +1505,73 @@ fn install_package_for_client(
     manifest: &AddonManifest,
     package: &[u8],
 ) -> Result<(), String> {
-    install_folders(
+    install_owned_folders(
+        &manifest.package_id,
         &addons_dir_for_client(client),
         &manifest.version,
         &manifest.artifact.folders,
         package,
     )
+}
+
+/// Installs like `install_folders`, and keeps a record per addon (`owner`) of
+/// the folders and version Brick installed for it. A folder of the last install
+/// that the new release no longer lists is removed, as an addon manager does,
+/// so it does not stay loaded beside what replaced it. Only a folder Brick
+/// itself wrote is ever removed: it is in Brick's record for this addon, and
+/// its TOC still carries the version Brick installed, so a copy that anything
+/// else has replaced since is left alone. Anything unclear leaves the folder.
+fn install_owned_folders(
+    owner: &str,
+    addons_dir: &Path,
+    version: &str,
+    folders: &[String],
+    package: &[u8],
+) -> Result<(), String> {
+    install_folders(addons_dir, version, folders, package)?;
+    let record_path = addons_dir.join(INSTALLED_RECORD);
+    let mut record: BTreeMap<String, InstalledRecord> = fs::read(&record_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    if let Some(last) = record.get(owner) {
+        for dropped in &last.folders {
+            let listed = folders.iter().any(|f| f.eq_ignore_ascii_case(dropped));
+            // one folder directly inside AddOns, never a path
+            let plain = Path::new(dropped).file_name().and_then(|n| n.to_str())
+                == Some(dropped.as_str())
+                && !dropped.starts_with('.');
+            let taken = record.iter().any(|(other, theirs)| {
+                other != owner && theirs.folders.iter().any(|f| f.eq_ignore_ascii_case(dropped))
+            });
+            if !listed
+                && plain
+                && !taken
+                && addon_toc_matches_version(addons_dir, dropped, &last.version)
+            {
+                let _ = fs::remove_dir_all(addons_dir.join(dropped));
+            }
+        }
+    }
+    record.insert(
+        owner.to_string(),
+        InstalledRecord {
+            version: version.to_string(),
+            folders: folders.to_vec(),
+        },
+    );
+    if let Ok(json) = serde_json::to_vec_pretty(&record) {
+        let _ = fs::write(&record_path, json);
+    }
+    Ok(())
+}
+
+const INSTALLED_RECORD: &str = ".brick-installed.json";
+
+#[derive(Serialize, Deserialize)]
+struct InstalledRecord {
+    version: String,
+    folders: Vec<String>,
 }
 
 /// Replaces `folders` in `addons_dir` with the package contents after every

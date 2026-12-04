@@ -22,7 +22,7 @@ use url::Url;
 
 use super::{
     addon_toc_matches_version, addons_dir_for_client, download_verified, ensure_sync_allowed,
-    fetch_signed_manifest, http_client, install_folders, is_sha256_hex, record_log, sha256_hex,
+    fetch_signed_manifest, http_client, install_owned_folders, is_sha256_hex, record_log, sha256_hex,
     validate_zip_path, Flavor, LogLevel, Settings, WowClient,
 };
 
@@ -379,7 +379,8 @@ fn sync_addon(
     let mut errors = Vec::new();
     for client in targets {
         ensure_sync_allowed()?;
-        match install_folders(
+        match install_owned_folders(
+            addon.id,
             &addons_dir_for_client(client),
             &entry.version,
             &entry.artifact.folders,
@@ -396,9 +397,11 @@ fn sync_addon(
     }
 }
 
-/// A folder an earlier release of the addon installed and the current release
-/// no longer ships is removed, so it does not stay loaded beside what replaced
-/// it. Only on a client whose install is the current release, and only a
+/// For installs made before Brick kept its record of installed folders (see
+/// `install_owned_folders`): a folder an earlier release of the addon installed
+/// and the current release no longer ships is removed, so it does not stay
+/// loaded beside what replaced it. Only on a client whose install is the
+/// current release, and only a
 /// folder that is the addon's own: it carries the addon's prefix and its TOC
 /// version names the addon, which the guild's packaging writes into every
 /// folder it ships. Another author's addon with the same prefix never has that.
@@ -788,6 +791,7 @@ fn installed_version(addons_dir: &std::path::Path, folder: &str) -> Option<Strin
 
 #[cfg(test)]
 mod tests {
+    use super::super::install_folders;
     use super::*;
     use std::{fs, io::Write, path::PathBuf};
     use zip::{write::SimpleFileOptions, ZipWriter};
@@ -1191,7 +1195,50 @@ mod tests {
         ));
     }
 
-    // Folder names and versions as on Lucas's PTR client on 4 Dec 2026: release
+    fn zip_of(folders: &[&str], version: &str) -> Vec<u8> {
+        let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for folder in folders {
+            writer
+                .start_file(format!("{folder}/{folder}.toc"), SimpleFileOptions::default())
+                .unwrap();
+            writer
+                .write_all(format!("## Version: {version}\n").as_bytes())
+                .unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    // Any addon: a folder Brick installed for it and the next release no longer
+    // lists is removed; folders Brick did not install for it stay.
+    #[test]
+    fn the_next_install_removes_folders_the_release_dropped() {
+        let root = std::env::temp_dir().join(format!("brick-extras-{}", uuid::Uuid::new_v4()));
+        let _cleanup = super::super::StagingCleanup(&root);
+        let client = client(&root.join("_retail_"));
+        let addons: PathBuf = addons_dir_for_client(&client);
+        let list = |folders: &[&str]| folders.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        write_toc(&addons, "Tool_Other", "v9");
+
+        let first = ["Tool", "Tool_Media", "Tool_Old", "Tool_Swapped"];
+        install_owned_folders("tool", &addons, "v1", &list(&first), &zip_of(&first, "v1")).unwrap();
+        let other = ["Thing", "Thing_Extra"];
+        install_owned_folders("thing", &addons, "v5", &list(&other), &zip_of(&other, "v5")).unwrap();
+        assert!(addons.join("Tool_Old").is_dir());
+        // something else has replaced this one since Brick installed it
+        write_toc(&addons, "Tool_Swapped", "someone-elses");
+
+        let second = ["Tool", "Tool_Media"];
+        install_owned_folders("tool", &addons, "v2", &list(&second), &zip_of(&second, "v2"))
+            .unwrap();
+        assert!(!addons.join("Tool_Old").exists());
+        for folder in ["Tool", "Tool_Media", "Tool_Swapped", "Tool_Other", "Thing", "Thing_Extra"] {
+            assert!(addons.join(folder).is_dir(), "{folder}");
+        }
+        assert!(addon_toc_matches_version(&addons, "Tool", "v2"));
+        assert!(addon_toc_matches_version(&addons, "Thing_Extra", "v5"));
+    }
+
+    // Folder names and versions as seen on a PTR client on 4 Dec 2026: release
     // 30 dropped the two packs that release 29 still shipped.
     #[test]
     fn folders_a_release_dropped_are_removed_and_nothing_else() {
