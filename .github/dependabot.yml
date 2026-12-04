@@ -1,7 +1,8 @@
 version: 2
 updates:
   - package-ecosystem: github-actions
-    open-pull-requests-limit: 5
+    # Version-update PRs are off; Dependabot security updates still open PRs.
+    open-pull-requests-limit: 0
     directory: /
     schedule:
       interval: weekly
@@ -10,7 +11,8 @@ updates:
         patterns:
           - "github/codeql-action/*"
   - package-ecosystem: cargo
-    open-pull-requests-limit: 5
+    # Version-update PRs are off; Dependabot security updates still open PRs.
+    open-pull-requests-limit: 0
     directory: /
     schedule:
       interval: weekly
