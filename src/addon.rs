@@ -1513,7 +1513,7 @@ fn install_package_for_client(
         package,
     )
 }
-
+
 /// Installs like `install_folders`, and keeps a record per addon (`owner`) of
 /// the folders and version Brick installed for it. A folder of the last install
 /// that the new release no longer lists is removed, as an addon manager does,
