@@ -22,8 +22,8 @@ use url::Url;
 
 use super::{
     addon_toc_matches_version, addons_dir_for_client, download_verified, ensure_sync_allowed,
-    fetch_signed_manifest, http_client, install_folders, is_sha256_hex, record_log, sha256_hex,
-    validate_zip_path, Flavor, LogLevel, Settings, WowClient,
+    fetch_signed_manifest, http_client, install_owned_folders, is_sha256_hex, record_log,
+    sha256_hex, validate_zip_path, Flavor, LogLevel, Settings, WowClient,
 };
 
 const FEED_URL: &str =
@@ -302,6 +302,18 @@ pub(super) fn sync(settings: &Settings) -> Result<(), String> {
             )),
             Err(error) => errors.push(error),
         }
+        ensure_sync_allowed()?;
+        let removed = remove_dropped_folders(&settings.clients, addon, entry);
+        if !removed.is_empty() {
+            let _ = record_log(
+                LogLevel::Info,
+                format!(
+                    "Removed {} folder(s) the release no longer ships: {}.",
+                    addon.name,
+                    removed.join(", ")
+                ),
+            );
+        }
     }
 
     ensure_sync_allowed()?;
@@ -367,7 +379,8 @@ fn sync_addon(
     let mut errors = Vec::new();
     for client in targets {
         ensure_sync_allowed()?;
-        match install_folders(
+        match install_owned_folders(
+            addon.id,
             &addons_dir_for_client(client),
             &entry.version,
             &entry.artifact.folders,
@@ -382,6 +395,58 @@ fn sync_addon(
     } else {
         Err(errors.join("; "))
     }
+}
+
+/// For installs made before Brick kept its record of installed folders (see
+/// `install_owned_folders`): a folder an earlier release of the addon installed
+/// and the current release no longer ships is removed, so it does not stay
+/// loaded beside what replaced it. Only on a client whose install is the
+/// current release, and only a
+/// folder that is the addon's own: it carries the addon's prefix and its TOC
+/// version names the addon, which the guild's packaging writes into every
+/// folder it ships. Another author's addon with the same prefix never has that.
+fn remove_dropped_folders(
+    clients: &[WowClient],
+    addon: &ExtraAddon,
+    entry: &ManifestAddon,
+) -> Vec<String> {
+    let Some(prefix) = addon.folder_prefix else {
+        return Vec::new();
+    };
+    let folders = &entry.artifact.folders;
+    let mut removed = Vec::new();
+    for client in clients {
+        let addons_dir = addons_dir_for_client(client);
+        if !folders
+            .iter()
+            .all(|folder| addon_toc_matches_version(&addons_dir, folder, &entry.version))
+        {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&addons_dir) else {
+            continue;
+        };
+        for dir in entries.flatten() {
+            let Ok(name) = dir.file_name().into_string() else {
+                continue;
+            };
+            let shipped = folders
+                .iter()
+                .any(|folder| folder.eq_ignore_ascii_case(&name));
+            let own = name.starts_with(prefix)
+                && dir.file_type().is_ok_and(|kind| kind.is_dir())
+                && installed_version(&addons_dir, &name).is_some_and(|version| {
+                    version.split_whitespace().any(|word| word == addon.name)
+                });
+            if shipped || !own {
+                continue;
+            }
+            if std::fs::remove_dir_all(dir.path()).is_ok() {
+                removed.push(format!("{name} on {}", client.path));
+            }
+        }
+    }
+    removed
 }
 
 /// A copy from another addon manager at the same version is left alone, so
@@ -726,6 +791,7 @@ fn installed_version(addons_dir: &std::path::Path, folder: &str) -> Option<Strin
 
 #[cfg(test)]
 mod tests {
+    use super::super::install_folders;
     use super::*;
     use std::{fs, io::Write, path::PathBuf};
     use zip::{write::SimpleFileOptions, ZipWriter};
@@ -1127,5 +1193,122 @@ mod tests {
             "!!AddonProfiler",
             "v1.4.38"
         ));
+    }
+
+    fn zip_of(folders: &[&str], version: &str) -> Vec<u8> {
+        let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for folder in folders {
+            writer
+                .start_file(
+                    format!("{folder}/{folder}.toc"),
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer
+                .write_all(format!("## Version: {version}\n").as_bytes())
+                .unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    // Any addon: a folder Brick installed for it and the next release no longer
+    // lists is removed; folders Brick did not install for it stay.
+    #[test]
+    fn the_next_install_removes_folders_the_release_dropped() {
+        let root = std::env::temp_dir().join(format!("brick-extras-{}", uuid::Uuid::new_v4()));
+        let _cleanup = super::super::StagingCleanup(&root);
+        let client = client(&root.join("_retail_"));
+        let addons: PathBuf = addons_dir_for_client(&client);
+        let list = |folders: &[&str]| folders.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        write_toc(&addons, "Tool_Other", "v9");
+
+        let first = ["Tool", "Tool_Media", "Tool_Old", "Tool_Swapped"];
+        install_owned_folders("tool", &addons, "v1", &list(&first), &zip_of(&first, "v1")).unwrap();
+        let other = ["Thing", "Thing_Extra"];
+        install_owned_folders("thing", &addons, "v5", &list(&other), &zip_of(&other, "v5"))
+            .unwrap();
+        assert!(addons.join("Tool_Old").is_dir());
+        // something else has replaced this one since Brick installed it
+        write_toc(&addons, "Tool_Swapped", "someone-elses");
+
+        let second = ["Tool", "Tool_Media"];
+        install_owned_folders(
+            "tool",
+            &addons,
+            "v2",
+            &list(&second),
+            &zip_of(&second, "v2"),
+        )
+        .unwrap();
+        assert!(!addons.join("Tool_Old").exists());
+        for folder in [
+            "Tool",
+            "Tool_Media",
+            "Tool_Swapped",
+            "Tool_Other",
+            "Thing",
+            "Thing_Extra",
+        ] {
+            assert!(addons.join(folder).is_dir(), "{folder}");
+        }
+        assert!(addon_toc_matches_version(&addons, "Tool", "v2"));
+        assert!(addon_toc_matches_version(&addons, "Thing_Extra", "v5"));
+    }
+
+    // Folder names and versions as seen on a PTR client on 4 Dec 2026: release
+    // 30 dropped the two packs that release 29 still shipped.
+    #[test]
+    fn folders_a_release_dropped_are_removed_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!("brick-extras-{}", uuid::Uuid::new_v4()));
+        let _cleanup = super::super::StagingCleanup(&root);
+        let client = client(&root.join("_retail_"));
+        let addons: PathBuf = addons_dir_for_client(&client);
+        let addon = find("advancewigs").unwrap();
+        let now = "v429.1 AdvanceWigs 30 (3378891)";
+        let before = "v429.1 AdvanceWigs 29 (2475502)";
+        let shipped = [
+            "BigWigs",
+            "BigWigs_Core",
+            "BigWigs_TheVenomousAbyss",
+            "BigWigs_Worldcore",
+        ];
+        for folder in shipped {
+            write_toc(&addons, folder, now);
+        }
+        write_toc(&addons, "BigWigs_VenomousAbyss", before);
+        write_toc(&addons, "BigWigs_UnbindingofKithix", before);
+        // someone else's plugin, a pack from BigWigs' own release, and another addon
+        write_toc(&addons, "BigWigs_Voice", "v12.0.5");
+        write_toc(&addons, "BigWigs_Nerubar", "v429.1");
+        write_toc(&addons, "AdvanceRaidTools", "v1.9.8");
+        let entry = entry("https://x", &shipped);
+        let entry = ManifestAddon {
+            version: now.into(),
+            ..entry
+        };
+
+        let removed = remove_dropped_folders(std::slice::from_ref(&client), addon, &entry);
+        assert_eq!(removed.len(), 2);
+        assert!(!addons.join("BigWigs_VenomousAbyss").exists());
+        assert!(!addons.join("BigWigs_UnbindingofKithix").exists());
+        for folder in
+            shipped
+                .iter()
+                .chain(&["BigWigs_Voice", "BigWigs_Nerubar", "AdvanceRaidTools"])
+        {
+            assert!(addons.join(folder).is_dir(), "{folder}");
+        }
+        assert!(remove_dropped_folders(std::slice::from_ref(&client), addon, &entry).is_empty());
+
+        // A client that is not on the current release yet is left as it is.
+        write_toc(&addons, "BigWigs_VenomousAbyss", before);
+        write_toc(&addons, "BigWigs_Core", before);
+        assert!(remove_dropped_folders(std::slice::from_ref(&client), addon, &entry).is_empty());
+        assert!(addons.join("BigWigs_VenomousAbyss").is_dir());
+
+        // An addon without a folder prefix never removes anything.
+        assert!(
+            remove_dropped_folders(std::slice::from_ref(&client), bugsack(), &entry).is_empty()
+        );
     }
 }
