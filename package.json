@@ -2,7 +2,7 @@
   "name": "brick",
   "private": true,
   "license": "MIT",
-  "version": "0.8.17",
+  "version": "0.8.18",
   "type": "module",
   "scripts": {
     "dev": "cargo run",
