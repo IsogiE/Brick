@@ -1,28 +1,40 @@
 name: CI
 
+# The only required pull request checks: one Linux job and one Windows job.
+# Main runs no checks of its own; the branch ruleset requires an up-to-date
+# branch, and Release verifies that main's tree is the tree these jobs tested.
+# Outside-world monitoring (new RustSec advisories, new WebKitGTK releases)
+# lives in monitor.yml and the release gate, so it never fails an unrelated PR.
+
 on:
   pull_request:
-  push:
-    branches:
-      - main
-      - 'ci/**'
+  # Once a day on main, so pull requests start from a warm Cargo cache
+  # (pull requests can restore main's caches, never the other way round).
+  schedule:
+    - cron: '41 4 * * *'
   workflow_dispatch:
+    inputs:
+      windows_binaries:
+        description: 'Also build the unsigned Windows release exe and native test binaries'
+        type: boolean
+        default: false
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  rust:
-    name: ${{ matrix.os }}
-    runs-on: ${{ fromJSON(matrix.os == 'windows-latest' && (vars.BRICK_WINDOWS_RUNNER || '"windows-latest"') || (vars.BRICK_LINUX_RUNNER || '"ubuntu-24.04"')) }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-22.04
-          - windows-latest
-
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      RUSTFLAGS: '-D warnings'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,13 +43,31 @@ jobs:
         with:
           node-version: 22.23.2
           package-manager-cache: false
-      - name: Check Linux release runtime availability
+
+      - name: Detect dependency changes
+        id: deps
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/check-release-runtime.mjs
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            # monitor.yml reports new advisories; the cache warm-up must not fail on them.
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ -z "$PR_NUMBER" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" --paginate --jq '.[].filename')"
+          if grep -qE '^(Cargo\.toml|Cargo\.lock|deny\.toml|vendor/|security/glib-backport\.txt)' <<<"$files"; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Check Pacman recipe configuration
-        if: runner.os == 'Linux'
         run: |
           python3 packaging/linux/check-pacman.py
           python3 packaging/linux/check-pacman.test.py
@@ -45,9 +75,40 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
           toolchain: 1.98.1
+          components: rustfmt
+      # Saved only by main's daily run; pull requests restore it read-only.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check formatting
+        run: |
+          cargo fmt --check
+          rustfmt --check --edition 2021 src/app_modules.rs
+          rustfmt --check --edition 2021 packaging/linux/apprun.rs
+
+      - name: Verify renderer backport provenance
+        run: python3 scripts/verify-eframe-backport.py
+
+      - name: Test scripts
+        run: |
+          node --test tests/*.test.mjs
+          node --test packaging/linux/*.test.mjs
+          python3 packaging/linux/install-runtime.test.py
+          node --test scripts/publish-*.test.mjs
+
+      - name: Check Rust security advisories
+        if: steps.deps.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          python3 scripts/verify-glib-backport.py
+          curl -sSLf --retry 3 -o "$RUNNER_TEMP/cargo-deny.tgz" \
+            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
+          echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $RUNNER_TEMP/cargo-deny.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tgz" -C "$RUNNER_TEMP" --strip-components=1 cargo-deny-0.20.2-x86_64-unknown-linux-musl/cargo-deny
+          "$RUNNER_TEMP/cargo-deny" check advisories
 
       - name: Install Linux dependencies
-        if: runner.os == 'Linux'
         run: |
           # Brick does not use the runner's optional Chrome package repository.
           sudo rm -f /etc/apt/sources.list.d/google-chrome*.list /etc/apt/sources.list.d/google-chrome*.sources
@@ -55,11 +116,9 @@ jobs:
           sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libdbus-1-dev libssl-dev librsvg2-dev libgtk-3-dev libwebkit2gtk-4.1-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gnome-keyring xvfb squashfs-tools bubblewrap ffmpeg
 
       - name: Install the verified Linux release runtime
-        if: runner.os == 'Linux'
         run: sudo --preserve-env=HTTP_PROXY,HTTPS_PROXY,NO_PROXY,http_proxy,https_proxy,no_proxy python3 packaging/linux/install-runtime.py
 
       - name: Allow the native player sandbox in the disposable Linux runner
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0) == 1 ]]; then
@@ -76,103 +135,27 @@ jobs:
           fi
 
       - name: Test the installed release runtime before compiling Brick
-        if: runner.os == 'Linux'
         run: python3 packaging/linux/test-runtime.py
 
-      - name: Check formatting
-        if: runner.os == 'Linux'
-        run: |
-          cargo fmt --check
-          rustfmt --check --edition 2021 src/app_modules.rs
-          rustfmt --check --edition 2021 packaging/linux/apprun.rs
-
-      - name: Verify renderer backport provenance
-        if: runner.os == 'Linux'
-        run: python3 scripts/verify-eframe-backport.py
-
-      - name: Check
-        env:
-          RUSTFLAGS: ${{ runner.os == 'Windows' && '-D warnings -C target-feature=+crt-static' || '-D warnings' }}
-        run: cargo check --locked
-
-      - name: Test player scripts
-        if: runner.os == 'Linux'
-        run: node --test tests/*.test.mjs
-
-      - name: Test AppImage sandbox relocation and startup
-        if: runner.os == 'Linux'
-        run: |
-          node --test packaging/linux/*.test.mjs
-          python3 packaging/linux/install-runtime.test.py
-
-      - name: Test addon feed publication decisions
-        if: runner.os == 'Linux'
-        run: node --test scripts/publish-*.test.mjs
-
       - name: Test
-        env:
-          RUSTFLAGS: ${{ runner.os == 'Windows' && '-D warnings -C target-feature=+crt-static' || '-D warnings' }}
         run: cargo test --locked
 
       - name: Test GLib pointer backport with optimization
-        if: runner.os == 'Linux'
+        if: steps.deps.outputs.changed == 'true'
         run: cargo test --locked --config 'profile.dev.package.glib.opt-level=3' --test glib_backport
 
-      - name: Test native player resizing
-        if: runner.os == 'Linux'
+      - name: Test native player resizing, overlays and fullscreen
         env:
-          RUSTFLAGS: '-D warnings'
           GDK_BACKEND: x11
           LIBGL_ALWAYS_SOFTWARE: '1'
           WEBKIT_DISABLE_DMABUF_RENDERER: '1'
-        run: xvfb-run -a dbus-run-session -- cargo test --locked --test native_player -- resize
-
-      - name: Test native playback overlays
-        if: runner.os == 'Linux'
-        env:
-          RUSTFLAGS: '-D warnings'
-          GDK_BACKEND: x11
-          LIBGL_ALWAYS_SOFTWARE: '1'
-          WEBKIT_DISABLE_DMABUF_RENDERER: '1'
-        run: xvfb-run -a dbus-run-session -- cargo test --locked --test native_player -- overlays
-
-      - name: Test native fullscreen transitions
-        if: runner.os == 'Linux'
-        env:
-          RUSTFLAGS: '-D warnings'
-          GDK_BACKEND: x11
-          LIBGL_ALWAYS_SOFTWARE: '1'
-          WEBKIT_DISABLE_DMABUF_RENDERER: '1'
-        run: xvfb-run -a dbus-run-session -- cargo test --locked --test native_player -- fullscreen
-
-      - name: Test Windows signature verification
-        if: runner.os == 'Windows'
-        shell: pwsh
         run: |
-          ./scripts/sync-signing-clock.test.ps1
-          ./scripts/prepare-certum-action.test.ps1
-          ./scripts/sign-windows.test.ps1
-          ./scripts/sign-windows-uninstaller.test.ps1
-          # NSIS must use the same PowerShell edition as the signing steps.
-          pwsh -NoProfile -ExecutionPolicy Bypass -Command 'Get-Item Cert:\CurrentUser | Out-Null'
-          if ($LASTEXITCODE -ne 0) { throw 'The NSIS signing shell cannot access the certificate store.' }
-
-      - name: Test updater against a real signed Windows release
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          RUSTFLAGS: '-D warnings -C target-feature=+crt-static'
-        run: |
-          $env:BRICK_SIGNED_INSTALLER_FIXTURE = Join-Path $env:RUNNER_TEMP 'brick-signed-fixture.exe'
-          Invoke-WebRequest 'https://github.com/IsogiE/Brick-Releases/releases/download/v0.5.2/brick_0.5.2_x64-setup.exe' -OutFile $env:BRICK_SIGNED_INSTALLER_FIXTURE
-          if ((Get-FileHash $env:BRICK_SIGNED_INSTALLER_FIXTURE -Algorithm SHA256).Hash -ne '22a6b59453e70351a5fd255c1c1f96d3795494dfb2565d85bf7b80ebbb63d914') { throw 'The public signing fixture has changed.' }
-          cargo test --locked authenticode_accepts_brick_and_rejects_tampering_and_other_publishers -- --ignored
-          if ($LASTEXITCODE -ne 0) { throw 'Runtime installer signature verification failed.' }
+          # The harness runs one native case per process.
+          for case in resize overlays fullscreen; do
+            xvfb-run -a dbus-run-session -- cargo test --locked --test native_player -- "$case"
+          done
 
       - name: Test Linux keyring storage
-        if: runner.os == 'Linux'
-        env:
-          RUSTFLAGS: '-D warnings'
         run: |
           test_dir="$(mktemp -d)"
           trap 'rm -rf "$test_dir"' EXIT
@@ -215,9 +198,6 @@ jobs:
           DBUS_SESSION_BUS_ADDRESS="unix:path=$test_dir/no-such-bus" cargo test --locked linux_keyring_failure -- --ignored --test-threads=1
 
       - name: Test isolated Linux device reset
-        if: runner.os == 'Linux'
-        env:
-          RUSTFLAGS: '-D warnings'
         run: |
           cargo test --locked --bin brick --no-run --message-format=json > "$RUNNER_TEMP/brick-erasure-artifacts.json"
           # Namespace setup needs privilege under the runner's user-map policy.
@@ -227,42 +207,77 @@ jobs:
             --cargo-artifacts "$RUNNER_TEMP/brick-erasure-artifacts.json" \
             --scratch-parent "$RUNNER_TEMP"
 
-      - name: Build release binary
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      RUSTFLAGS: '-D warnings -C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: 1.98.1
+      # Saved only by main's daily run; pull requests restore it read-only.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Test Windows signature verification
+        shell: pwsh
+        run: |
+          ./scripts/sync-signing-clock.test.ps1
+          ./scripts/prepare-certum-action.test.ps1
+          ./scripts/sign-windows.test.ps1
+          ./scripts/sign-windows-uninstaller.test.ps1
+          # NSIS must use the same PowerShell edition as the signing steps.
+          pwsh -NoProfile -ExecutionPolicy Bypass -Command 'Get-Item Cert:\CurrentUser | Out-Null'
+          if ($LASTEXITCODE -ne 0) { throw 'The NSIS signing shell cannot access the certificate store.' }
+
+      - name: Test updater against a real signed Windows release
+        shell: pwsh
+        run: |
+          $env:BRICK_SIGNED_INSTALLER_FIXTURE = Join-Path $env:RUNNER_TEMP 'brick-signed-fixture.exe'
+          Invoke-WebRequest 'https://github.com/IsogiE/Brick-Releases/releases/download/v0.5.2/brick_0.5.2_x64-setup.exe' -OutFile $env:BRICK_SIGNED_INSTALLER_FIXTURE
+          if ((Get-FileHash $env:BRICK_SIGNED_INSTALLER_FIXTURE -Algorithm SHA256).Hash -ne '22a6b59453e70351a5fd255c1c1f96d3795494dfb2565d85bf7b80ebbb63d914') { throw 'The public signing fixture has changed.' }
+          cargo test --locked authenticode_accepts_brick_and_rejects_tampering_and_other_publishers -- --ignored
+          if ($LASTEXITCODE -ne 0) { throw 'Runtime installer signature verification failed.' }
+
+      # Unsigned pre-release candidate for manual testing, built only on request:
+      # a manual run with windows_binaries, or a PR labelled windows-binaries.
+      # It is not signed, attested or published.
+      - name: Build unsigned Windows release binary
+        if: inputs.windows_binaries || contains(github.event.pull_request.labels.*.name, 'windows-binaries')
         env:
           BRICK_DISCORD_CLIENT_ID: ${{ vars.BRICK_DISCORD_CLIENT_ID }}
           BRICK_TWITCH_CLIENT_ID: ${{ vars.BRICK_TWITCH_CLIENT_ID }}
           BRICK_DISCORD_REDIRECT_URI: ${{ vars.BRICK_DISCORD_REDIRECT_URI }}
           BRICK_PRESENCE_API_URL: ${{ vars.BRICK_PRESENCE_API_URL }}
-          RUSTFLAGS: ${{ runner.os == 'Windows' && '-D warnings -C target-feature=+crt-static' || '-D warnings' }}
         run: cargo build --release --locked
-
-      # Unsigned pre-release candidate for manual testing. It is built with the
-      # release configuration but is not signed, attested or published.
       - name: Retain unsigned Windows release binary
-        if: runner.os == 'Windows'
+        if: inputs.windows_binaries || contains(github.event.pull_request.labels.*.name, 'windows-binaries')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: brick-windows-unsigned
           path: target/release/brick.exe
           if-no-files-found: error
           retention-days: 1
-
-      - name: Build isolated Windows interactive smoke tests
-        if: runner.os == 'Windows'
-        env:
-          RUSTFLAGS: '-D warnings -C target-feature=+crt-static'
-          BRICK_PRESENCE_API_URL: 'http://127.0.0.1:18083'
-        run: cargo test --locked --bin brick --no-run
-
-      - name: Build native rendering regression
-        if: runner.os == 'Windows'
-        env:
-          RUSTFLAGS: '-D warnings -C target-feature=+crt-static'
+      - name: Build Windows interactive smoke and native rendering tests
+        if: inputs.windows_binaries || contains(github.event.pull_request.labels.*.name, 'windows-binaries')
         run: |
+          $env:BRICK_PRESENCE_API_URL = 'http://127.0.0.1:18083'
+          cargo test --locked --bin brick --no-run
+          Remove-Item Env:BRICK_PRESENCE_API_URL
           cargo test --locked --test native_rendering --test native_window_geometry --no-run
-
       - name: Retain Windows native test binaries
-        if: runner.os == 'Windows'
+        if: inputs.windows_binaries || contains(github.event.pull_request.labels.*.name, 'windows-binaries')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: brick-windows-native-tests
