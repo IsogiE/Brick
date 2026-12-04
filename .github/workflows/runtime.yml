@@ -1,0 +1,134 @@
+name: Linux runtime
+
+# Builds the prebuilt WebKitGTK runtime that Linux CI and releases install
+# (packaging/linux/build-runtime-artifact.sh), attests it and, when asked,
+# publishes it as an immutable release in Brick-Releases. Run it by hand only
+# when the WebKitGTK version in that script changes; then pin the printed
+# size and SHA-256 in packaging/linux/runtime.lock.json in a pull request.
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish the built runtime to Brick-Releases'
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: runtime
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build WebKitGTK runtime
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      file: ${{ steps.result.outputs.file }}
+      tag: ${{ steps.result.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free runner disk for the WebKit build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Build the runtime from the pinned WebKitGTK source
+        run: |
+          # The hosted runner has 4 cores and 16 GB of memory; 4 compiler jobs fit.
+          sudo env BRICK_RUNTIME_BUILD_JOBS=4 bash packaging/linux/build-runtime-artifact.sh "$RUNNER_TEMP/runtime"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/runtime"
+      - name: Record the artifact identity
+        id: result
+        run: |
+          set -euo pipefail
+          version="$(cat "$RUNNER_TEMP/runtime/version.txt")"
+          file="brick-webkitgtk-$version-ubuntu24.04-amd64.tar.xz"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          echo "tag=runtime-webkitgtk-$version-ubuntu24.04-amd64-r1" >> "$GITHUB_OUTPUT"
+          {
+            echo "### WebKitGTK $version runtime"
+            echo "- file: \`$file\`"
+            echo "- bytes: $(stat -c %s "$RUNNER_TEMP/runtime/$file")"
+            echo "- sha256: \`$(cut -d' ' -f1 "$RUNNER_TEMP/runtime/runtime.sha256")\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify the archive with the same checks CI uses
+        run: |
+          set -euo pipefail
+          version="$(cat "$RUNNER_TEMP/runtime/version.txt")"
+          file="$RUNNER_TEMP/runtime/${{ steps.result.outputs.file }}"
+          python3 - "$version" "$file" packaging/linux/runtime.lock.json > "$RUNNER_TEMP/lock.json" <<'PY'
+          import hashlib, json, sys, os
+          version, path, lock_path = sys.argv[1:]
+          lock = json.load(open(lock_path))
+          tag = f'runtime-webkitgtk-{version}-ubuntu24.04-amd64-r1'
+          name = f'brick-webkitgtk-{version}-ubuntu24.04-amd64.tar.xz'
+          lock.update(version=version, tag=tag, fileName=name,
+                      url=f'https://github.com/IsogiE/Brick-Releases/releases/download/{tag}/{name}',
+                      sha256=hashlib.sha256(open(path, 'rb').read()).hexdigest(), bytes=os.path.getsize(path))
+          lock['source']['url'] = f'https://webkitgtk.org/releases/webkitgtk-{version}.tar.xz'
+          lock['source']['sha256'] = open(os.path.join(os.path.dirname(path), 'source.sha256')).read().split()[0]
+          print(json.dumps(lock, indent=2))
+          PY
+          python3 packaging/linux/install-runtime.py --lock "$RUNNER_TEMP/lock.json" --archive "$file" --verify-only
+          cp "$RUNNER_TEMP/lock.json" "$RUNNER_TEMP/runtime/runtime.lock.json"
+      - name: Attest the runtime archive
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: ${{ runner.temp }}/runtime/${{ steps.result.outputs.file }}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: brick-webkit-runtime
+          path: ${{ runner.temp }}/runtime/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish immutable runtime release
+    needs: build
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    steps:
+      - name: Download this run's runtime artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name brick-webkit-runtime --dir "$RUNNER_TEMP/runtime"
+      - name: Verify provenance, then publish as an immutable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FEED_TOKEN: ${{ secrets.BRICK_RELEASE_TOKEN }}
+          FILE: ${{ needs.build.outputs.file }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/runtime/$FILE"
+          gh attestation verify "$archive" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/runtime.yml" \
+            --source-ref refs/heads/main --deny-self-hosted-runners
+          export GH_TOKEN="$FEED_TOKEN"
+          if gh api "repos/IsogiE/Brick-Releases/releases/tags/$TAG" > /dev/null 2>&1; then
+            echo "::error::$TAG already exists; runtime releases are never replaced. Bump the -r suffix."
+            exit 1
+          fi
+          gh release create "$TAG" --repo IsogiE/Brick-Releases --draft --latest=false \
+            --title "WebKitGTK runtime $TAG" \
+            --notes "Built and attested by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            "$archive"
+          gh release edit "$TAG" --repo IsogiE/Brick-Releases --draft=false --latest=false
+          immutable="$(gh api "repos/IsogiE/Brick-Releases/releases/tags/$TAG" --jq .immutable)"
+          [[ "$immutable" == true ]] || { echo "::error::$TAG did not become immutable"; exit 1; }
+          echo "Published $TAG. Pin runtime.lock.json from the build job's artifact." >> "$GITHUB_STEP_SUMMARY"
