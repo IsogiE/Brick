@@ -1886,11 +1886,9 @@ impl Client {
             if position < own_reports {
                 // A logger who left the raid keeps logging whatever they do
                 // next. Those pulls are not the streamer's.
-                pulls.extend(
-                    mapped
-                        .into_iter()
-                        .filter(|pull| pov_match != PovMatch::Confirmed || pull_lists(report, pull, pov)),
-                );
+                pulls.extend(mapped.into_iter().filter(|pull| {
+                    pov_match != PovMatch::Confirmed || pull_lists(report, pull, pov)
+                }));
             } else {
                 // A filler pull overlapping one of the streamer's pulls is that
                 // pull seen by another logger (or a different group's attempt).
@@ -1898,9 +1896,8 @@ impl Client {
                 let gaps: Vec<_> = mapped
                     .into_iter()
                     .filter(|pull| {
-                        !own.iter().any(|mine| {
-                            pull.start_ms < mine.end_ms && mine.start_ms < pull.end_ms
-                        })
+                        !own.iter()
+                            .any(|mine| pull.start_ms < mine.end_ms && mine.start_ms < pull.end_ms)
                     })
                     .collect();
                 pulls.extend(gaps);
@@ -3958,7 +3955,10 @@ mod tests {
         for fight in wandering["fights"].as_array_mut().unwrap() {
             fight["friendlyPlayers"] = json!([1, 2, 3, 4]);
         }
-        wandering["fights"].as_array_mut().unwrap().push(json!({"id":4,"encounterID":3101,
+        wandering["fights"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":4,"encounterID":3101,
             "difficulty":4,"name":"Sszorak","kill":true,"startTime":3_000_000,"endTime":3_200_000,
             "friendlyPlayers":[2, 5]}));
         // Claimi logs every pull, on a clock a second off Strike's.
@@ -4005,12 +4005,22 @@ mod tests {
         let both = review(vec![strike.clone(), claimi(raid.clone()), other.clone()]);
         assert_eq!(both.pov, PovMatch::Confirmed);
         assert_eq!(sources(&both), expected);
-        assert_eq!(sources(&review(vec![wandering, claimi(raid.clone())])), expected);
+        assert_eq!(
+            sources(&review(vec![wandering, claimi(raid.clone())])),
+            expected
+        );
         // Claimi's log still fills the gap when its list misses the streamer's
         // name, or carries no list at all, as long as it is the same raid.
-        let renamed = json!([{"id":2,"name":"Strike"},{"id":3,"name":"Claimi"},{"id":4,"name":"Terza"}]);
-        assert_eq!(sources(&review(vec![strike.clone(), claimi(renamed)])), expected);
-        assert_eq!(sources(&review(vec![strike.clone(), claimi(json!([]))])), expected);
+        let renamed =
+            json!([{"id":2,"name":"Strike"},{"id":3,"name":"Claimi"},{"id":4,"name":"Terza"}]);
+        assert_eq!(
+            sources(&review(vec![strike.clone(), claimi(renamed)])),
+            expected
+        );
+        assert_eq!(
+            sources(&review(vec![strike.clone(), claimi(json!([]))])),
+            expected
+        );
         // A different group's log never fills it.
         let strangers = json!([{"id":1,"name":"Lazel"},{"id":2,"name":"Ariaeon"}]);
         assert_eq!(
