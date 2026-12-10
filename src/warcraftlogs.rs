@@ -209,7 +209,8 @@ pub enum PovMatch {
     /// No report in the window carries a player list, or the POV has no names.
     #[default]
     Unknown,
-    /// Only reports listing one of the streamer's names are shown.
+    /// Reports listing one of the streamer's names are shown, and pulls they
+    /// miss are filled from other guild reports of the same raid.
     Confirmed,
     /// Reports list players, but none of them is the streamer: every
     /// overlapping report stays, and the viewer is told to check.
@@ -1834,23 +1835,39 @@ impl Client {
             })
             .cloned()
             .collect();
-        // Keep the reports the streamer logged in. Without a confirmed one,
+        // Prefer the reports the streamer logged in. Without a confirmed one,
         // every overlapping report stays and the viewer sees the doubt.
         let pov_match = pov_match(&reports, pov);
+        // Pulls the streamer's own reports miss (their logger left the raid or
+        // stopped logging) come from any other guild report of the same raid.
+        let mut fillers = Vec::new();
         if pov_match == PovMatch::Confirmed {
-            reports.retain(|report| report_lists(report, pov) == Some(true));
+            let (own, others): (Vec<_>, Vec<_>) = reports
+                .into_iter()
+                .partition(|report| report_lists(report, pov) == Some(true));
+            let raiders = raid_roster(&own);
+            fillers = others
+                .into_iter()
+                .filter(|report| same_raid(report, &raiders))
+                .collect();
+            reports = own;
         }
-        if reports.len() > 20 {
+        if reports.len() + fillers.len() > 20 {
             return Err(
                 "Too many overlapping reports to match this broadcast automatically.".into(),
             );
         }
         self.reports
             .retain(|_, (at, _)| at.elapsed() < Duration::from_secs(120));
-        let mut pulls = Vec::new();
+        let mut pulls: Vec<Pull> = Vec::new();
+        let mut own_pulls = 0;
         let mut complete_reports = BTreeSet::new();
-        for report in reports {
+        let own_reports = reports.len();
+        for (position, report) in reports.into_iter().chain(fillers).enumerate() {
             check_cancelled(&self.cancel)?;
+            if position == own_reports {
+                own_pulls = pulls.len();
+            }
             let code = report["code"]
                 .as_str()
                 .filter(|s| report_code(s))
@@ -1865,7 +1882,29 @@ impl Client {
             if report_complete {
                 complete_reports.insert(code.to_owned());
             }
-            pulls.extend(map_pulls(report, &replay)?);
+            let mapped = map_pulls(report, &replay)?;
+            if position < own_reports {
+                // A logger who left the raid keeps logging whatever they do
+                // next. Those pulls are not the streamer's.
+                pulls.extend(
+                    mapped
+                        .into_iter()
+                        .filter(|pull| pov_match != PovMatch::Confirmed || pull_lists(report, pull, pov)),
+                );
+            } else {
+                // A filler pull overlapping one of the streamer's pulls is that
+                // pull seen by another logger (or a different group's attempt).
+                let (own, _) = pulls.split_at(own_pulls);
+                let gaps: Vec<_> = mapped
+                    .into_iter()
+                    .filter(|pull| {
+                        !own.iter().any(|mine| {
+                            pull.start_ms < mine.end_ms && mine.start_ms < pull.end_ms
+                        })
+                    })
+                    .collect();
+                pulls.extend(gaps);
+            }
         }
         let unique = same_report_pulls(pulls);
         check_cancelled(&self.cancel)?;
@@ -1926,6 +1965,69 @@ fn report_lists(report: &Value, pov: &[String]) -> Option<bool> {
             .as_str()
             .is_some_and(|name| pov.iter().any(|own| names_match(own, name)))
     }))
+}
+
+/// Whether the streamer took part in a pull. Pulls without attendance, or
+/// whose attendance the report's player list can't name, decide nothing.
+fn pull_lists(report: &Value, pull: &Pull, pov: &[String]) -> bool {
+    let Some(friendly) = &pull.friendly_players else {
+        return true;
+    };
+    let Some(players) = report["players"]
+        .as_array()
+        .filter(|players| !players.is_empty() && players.len() <= 500)
+    else {
+        return true;
+    };
+    let names: Vec<&str> = friendly
+        .iter()
+        .filter_map(|id| {
+            players
+                .iter()
+                .find(|player| player["id"].as_u64() == Some(*id))
+                .and_then(|player| player["name"].as_str())
+        })
+        .collect();
+    names.is_empty()
+        || names
+            .iter()
+            .any(|name| pov.iter().any(|own| names_match(own, name)))
+}
+
+/// Every character listed in the streamer's own reports.
+fn raid_roster(reports: &[Value]) -> std::collections::HashSet<String> {
+    reports
+        .iter()
+        .filter_map(|report| {
+            report["players"]
+                .as_array()
+                .filter(|players| players.len() <= 500)
+        })
+        .flatten()
+        .filter_map(|player| player["name"].as_str())
+        .map(character_key)
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// Another guild report belongs to the streamer's raid when at least half of
+/// its (or the roster's, if smaller) characters are in that raid's roster. A
+/// report without a player list decides nothing, so it may fill gaps too.
+fn same_raid(report: &Value, roster: &std::collections::HashSet<String>) -> bool {
+    let Some(players) = report["players"]
+        .as_array()
+        .filter(|players| !players.is_empty() && players.len() <= 500)
+    else {
+        return true;
+    };
+    let names: std::collections::HashSet<_> = players
+        .iter()
+        .filter_map(|player| player["name"].as_str())
+        .map(character_key)
+        .filter(|name| !name.is_empty())
+        .collect();
+    let shared = names.iter().filter(|name| roster.contains(*name)).count();
+    !names.is_empty() && !roster.is_empty() && shared * 2 >= names.len().min(roster.len())
 }
 
 fn pov_match(reports: &[Value], pov: &[String]) -> PovMatch {
@@ -3825,6 +3927,96 @@ mod tests {
         let unnamed = review(&[&theirs, &ours], &[]);
         assert_eq!(unnamed.pov, PovMatch::Unknown);
         assert_eq!(unnamed.pulls.len(), 2);
+    }
+
+    #[test]
+    fn pulls_after_the_streamers_logger_leaves_come_from_another_guild_log() {
+        let replay: Replay = serde_json::from_value(json!({
+            "provider":"twitch","videoId":"2909773993","broadcastId":"2909773993",
+            "startedAt":"2026-10-24T19:53:31Z","availableSeconds":14_400,
+        }))
+        .unwrap();
+        let start = replay.start_ms().unwrap();
+        let fights = |pulls: std::ops::RangeInclusive<i64>, shift: i64| -> Value {
+            pulls
+                .map(|n| {
+                    json!({"id":n,"encounterID":3100,"difficulty":5,"name":"The Coiled Altar",
+                        "kill":false,"startTime":n * 600_000 + shift,"endTime":n * 600_000 + 300_000 + shift})
+                })
+                .collect()
+        };
+        let raid = json!([{"id":1,"name":"Sep"},{"id":2,"name":"Strike"},{"id":3,"name":"Claimi"},
+            {"id":4,"name":"Terza"}]);
+        // Strike logs the first three pulls, then leaves the raid.
+        let strike = json!({"code":"StrikeLogged0001","startTime":start,"endTime":start + 2_200_000,
+            "players":raid,"fights":fights(1..=3, 0)});
+        // Or he keeps logging and joins another group's raid.
+        let mut wandering = strike.clone();
+        wandering["endTime"] = json!(start + 6_400_000);
+        wandering["players"] = json!([{"id":1,"name":"Sep"},{"id":2,"name":"Strike"},
+            {"id":3,"name":"Claimi"},{"id":4,"name":"Terza"},{"id":5,"name":"Lazel"}]);
+        for fight in wandering["fights"].as_array_mut().unwrap() {
+            fight["friendlyPlayers"] = json!([1, 2, 3, 4]);
+        }
+        wandering["fights"].as_array_mut().unwrap().push(json!({"id":4,"encounterID":3101,
+            "difficulty":4,"name":"Sszorak","kill":true,"startTime":3_000_000,"endTime":3_200_000,
+            "friendlyPlayers":[2, 5]}));
+        // Claimi logs every pull, on a clock a second off Strike's.
+        let claimi = |players: Value| {
+            json!({"code":"ClaimiLogged0001","startTime":start + 1_000,"endTime":start + 6_400_000,
+                "players":players,"fights":fights(1..=10, 0)})
+        };
+        // Another group of the guild raids at the same time.
+        let other = json!({"code":"OtherGroup000001","startTime":start,"endTime":start + 6_400_000,
+            "players":[{"id":1,"name":"Lazel"},{"id":2,"name":"Ariaeon"}],
+            "fights":[{"id":1,"encounterID":3101,"difficulty":5,"name":"Sszorak","kill":false,
+                "startTime":4_450_000,"endTime":4_500_000}]});
+        let review = |reports: Vec<Value>| {
+            let mut client = Client::new().unwrap();
+            let window = report_window(start, start + 14_400_000).unwrap();
+            client.directory = Some(ReportDirectory {
+                window,
+                loaded_at: Instant::now(),
+                reports: reports.clone(),
+            });
+            for report in reports {
+                client.reports.insert(
+                    report["code"].as_str().unwrap().to_owned(),
+                    (Instant::now(), report),
+                );
+            }
+            let mut review = client
+                .review_replay(None, replay.clone(), &["Sep".into()])
+                .unwrap();
+            review.prefer_verified_pulls();
+            review
+        };
+        let sources = |review: &Review| {
+            review
+                .pulls
+                .iter()
+                .map(|pull| (pull.report.clone(), pull.id))
+                .collect::<Vec<_>>()
+        };
+        let expected: Vec<_> = (1..=3)
+            .map(|id| ("StrikeLogged0001".to_owned(), id))
+            .chain((4..=10).map(|id| ("ClaimiLogged0001".to_owned(), id)))
+            .collect();
+        let both = review(vec![strike.clone(), claimi(raid.clone()), other.clone()]);
+        assert_eq!(both.pov, PovMatch::Confirmed);
+        assert_eq!(sources(&both), expected);
+        assert_eq!(sources(&review(vec![wandering, claimi(raid.clone())])), expected);
+        // Claimi's log still fills the gap when its list misses the streamer's
+        // name, or carries no list at all, as long as it is the same raid.
+        let renamed = json!([{"id":2,"name":"Strike"},{"id":3,"name":"Claimi"},{"id":4,"name":"Terza"}]);
+        assert_eq!(sources(&review(vec![strike.clone(), claimi(renamed)])), expected);
+        assert_eq!(sources(&review(vec![strike.clone(), claimi(json!([]))])), expected);
+        // A different group's log never fills it.
+        let strangers = json!([{"id":1,"name":"Lazel"},{"id":2,"name":"Ariaeon"}]);
+        assert_eq!(
+            sources(&review(vec![strike.clone(), claimi(strangers)])),
+            expected[..3].to_vec()
+        );
     }
 
     #[test]
