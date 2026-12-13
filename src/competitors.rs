@@ -476,7 +476,7 @@ impl Setup {
                 }
                 if !youtube.is_empty() && !youtube_channel(youtube) {
                     return Some(format!(
-                        "{name}: {} needs the YouTube channel id that starts with UC.",
+                        "{name}: {}'s YouTube link isn't a channel Brick found yet.",
                         pov.name.trim()
                     ));
                 }
@@ -573,6 +573,101 @@ pub fn realm_slug(realm: &str) -> String {
         .filter(|c| !matches!(c, '\'' | '’'))
         .map(|c| if c.is_whitespace() { '-' } else { c })
         .collect()
+}
+
+/// What a setup check found: a guild's or channel's own name, and for a
+/// YouTube channel its id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub name: String,
+    pub id: Option<String>,
+}
+
+/// What an officer typed into the setup, made checkable.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Lookup {
+    Guild {
+        region: String,
+        realm: String,
+        guild: String,
+    },
+    Twitch(String),
+    /// A channel id (UC…) or an @handle.
+    Youtube(String),
+}
+
+/// Asks the server whether a guild or channel exists. `None` means it doesn't.
+pub fn check(access: &crate::guild::Access, lookup: &Lookup) -> Result<Option<Found>, Error> {
+    let pairs: Vec<(&str, &str)> = match lookup {
+        Lookup::Guild {
+            region,
+            realm,
+            guild,
+        } => vec![
+            ("kind", "guild"),
+            ("region", region),
+            ("realm", realm),
+            ("guild", guild),
+        ],
+        Lookup::Twitch(login) => vec![("kind", "twitch"), ("channel", login)],
+        Lookup::Youtube(channel) => vec![("kind", "youtube"), ("channel", channel)],
+    };
+    let body = get(access, &format!("/v1/competitors/check?{}", query(&pairs)))?;
+    if body["found"].as_bool() != Some(true) {
+        return Ok(None);
+    }
+    let name = text(&body["name"], 64).ok_or_else(invalid)?;
+    let id = text(&body["id"], 24).filter(|id| youtube_channel(id));
+    Ok(Some(Found { name, id }))
+}
+
+/// Region, realm and guild from a pasted Raider.IO guild link, like
+/// `https://raider.io/guilds/us/illidan/Liquid`.
+pub fn raiderio_guild(link: &str) -> Option<(String, String, String)> {
+    let rest = link.trim().split("raider.io/guilds/").nth(1)?;
+    let mut parts = rest.split(['/', '?', '#']);
+    let region = parts.next()?.to_lowercase();
+    let realm = parts.next()?.to_lowercase();
+    let guild: String = url::form_urlencoded::parse(format!("g={}", parts.next()?).as_bytes())
+        .next()?
+        .1
+        .trim()
+        .to_owned();
+    (REGIONS.contains(&region.as_str()) && !realm.is_empty() && !guild.is_empty())
+        .then_some((region, realm, guild))
+}
+
+/// A Twitch login from a channel link or a plain name.
+pub fn twitch_from(text: &str) -> String {
+    let text = text.trim();
+    let login = text
+        .split("twitch.tv/")
+        .nth(1)
+        .unwrap_or(text)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    login.trim_start_matches('@').to_lowercase()
+}
+
+/// A YouTube channel id or @handle from a channel link or what was typed.
+pub fn youtube_from(text: &str) -> String {
+    let text = text.trim();
+    let tail = |marker: &str| {
+        text.split(marker).nth(1).map(|rest| {
+            rest.split(['/', '?', '#'])
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        })
+    };
+    if let Some(id) = tail("/channel/") {
+        return id;
+    }
+    if let Some(handle) = tail("/@") {
+        return format!("@{handle}");
+    }
+    text.to_owned()
 }
 
 pub fn fetch_setup(access: &crate::guild::Access) -> Result<Setup, Error> {
@@ -829,7 +924,7 @@ mod tests {
         setup.guilds.last_mut().unwrap().povs[0].youtube = "@TeamLiquidMMO".into();
         assert_eq!(
             setup.problem().as_deref(),
-            Some("Echo: Team stream needs the YouTube channel id that starts with UC.")
+            Some("Echo: Team stream's YouTube link isn't a channel Brick found yet.")
         );
         setup.guilds.last_mut().unwrap().povs[0].youtube.clear();
         setup.guilds.last_mut().unwrap().povs[0].twitch = "Echo_Esports".into();
@@ -865,5 +960,39 @@ mod tests {
         );
         assert!(player_address(&video(Provider::Twitch, "7GfnGVMNexI"), 1.0, true).is_none());
         assert!(player_address(&video(Provider::Youtube, "../x/y?z=1&"), 1.0, true).is_none());
+    }
+
+    #[test]
+    fn pasted_links_become_what_the_setup_stores() {
+        assert_eq!(
+            raiderio_guild("https://raider.io/guilds/us/illidan/Liquid"),
+            Some(("us".into(), "illidan".into(), "Liquid".into()))
+        );
+        assert_eq!(
+            raiderio_guild("raider.io/guilds/eu/twisting-nether/Method?tab=progress"),
+            Some(("eu".into(), "twisting-nether".into(), "Method".into()))
+        );
+        assert_eq!(
+            raiderio_guild("https://raider.io/guilds/eu/tarren-mill/Echo%20Esports"),
+            Some(("eu".into(), "tarren-mill".into(), "Echo Esports".into()))
+        );
+        assert_eq!(raiderio_guild("https://raider.io/characters/us/x/y"), None);
+        assert_eq!(
+            twitch_from("https://www.twitch.tv/teamliquid/videos"),
+            "teamliquid"
+        );
+        assert_eq!(twitch_from("Echo_Esports"), "echo_esports");
+        assert_eq!(
+            youtube_from("https://www.youtube.com/@TeamLiquidMMO/streams"),
+            "@TeamLiquidMMO"
+        );
+        assert_eq!(
+            youtube_from("https://youtube.com/channel/UCANKeVhjyPq-BihWPg_k9Hw"),
+            "UCANKeVhjyPq-BihWPg_k9Hw"
+        );
+        assert_eq!(
+            youtube_from("UCANKeVhjyPq-BihWPg_k9Hw"),
+            "UCANKeVhjyPq-BihWPg_k9Hw"
+        );
     }
 }
