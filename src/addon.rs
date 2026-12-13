@@ -1528,7 +1528,21 @@ fn install_owned_folders(
     folders: &[String],
     package: &[u8],
 ) -> Result<(), String> {
-    install_folders(addons_dir, version, folders, package)?;
+    install_owned_folders_with(owner, addons_dir, version, folders, package, true)
+}
+
+/// `install_owned_folders` for an addon whose TOC may have no `## Version`
+/// line when `toc_version` is false: the package is not checked against
+/// `version`, which then lives only in Brick's install record.
+fn install_owned_folders_with(
+    owner: &str,
+    addons_dir: &Path,
+    version: &str,
+    folders: &[String],
+    package: &[u8],
+    toc_version: bool,
+) -> Result<(), String> {
+    install_folders_with(addons_dir, version, folders, package, toc_version)?;
     let record_path = addons_dir.join(INSTALLED_RECORD);
     let mut record: BTreeMap<String, InstalledRecord> = fs::read(&record_path)
         .ok()
@@ -1578,13 +1592,38 @@ struct InstalledRecord {
     folders: Vec<String>,
 }
 
+/// The version Brick last installed for `owner` in `addons_dir`, from its
+/// install record, when every folder of that install is still there.
+fn recorded_version(addons_dir: &Path, owner: &str) -> Option<String> {
+    let bytes = fs::read(addons_dir.join(INSTALLED_RECORD)).ok()?;
+    let record: BTreeMap<String, InstalledRecord> = serde_json::from_slice(&bytes).ok()?;
+    let last = record.get(owner)?;
+    (!last.folders.is_empty()
+        && last
+            .folders
+            .iter()
+            .all(|folder| addons_dir.join(folder).is_dir()))
+    .then(|| last.version.clone())
+}
+
 /// Replaces `folders` in `addons_dir` with the package contents after every
 /// folder's TOC matches `version`. Other addon folders are never touched.
+#[cfg(test)]
 fn install_folders(
     addons_dir: &Path,
     version: &str,
     folders: &[String],
     package: &[u8],
+) -> Result<(), String> {
+    install_folders_with(addons_dir, version, folders, package, true)
+}
+
+fn install_folders_with(
+    addons_dir: &Path,
+    version: &str,
+    folders: &[String],
+    package: &[u8],
+    toc_version: bool,
 ) -> Result<(), String> {
     ensure_sync_allowed()?;
     fs::create_dir_all(addons_dir)
@@ -1607,7 +1646,7 @@ fn install_folders(
             let _ = fs::remove_dir_all(&staging_dir);
             return Err(format!("Addon package did not contain folder {folder}."));
         }
-        if !addon_toc_matches_version(&staging_dir, folder, version) {
+        if toc_version && !addon_toc_matches_version(&staging_dir, folder, version) {
             return Err(format!(
                 "Addon package TOC version mismatch for {folder}; expected {}.",
                 version.trim()

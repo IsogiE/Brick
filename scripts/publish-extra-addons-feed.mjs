@@ -31,6 +31,11 @@ export const catalog = [
   {
     id: 'bigwigs', source: 'github-release', repo: 'BigWigsMods/BigWigs', folder: 'BigWigs',
     folderPrefix: 'BigWigs_', prereleases: true
+  },
+  // Its TOC has no `## Version` line; Brick tracks the release itself.
+  {
+    id: 'weakauras-sharedmedia', source: 'github-release', repo: 'WeakAuras/WeakAuras_SharedMedia',
+    folder: 'WeakAuras_SharedMedia', tocVersion: false
   }
 ];
 
@@ -216,6 +221,15 @@ export function tocVersion(toc) {
   return '';
 }
 
+// Every folder's TOC must name the release, except for an addon that ships
+// no `## Version` line at all (tocVersion: false), which only needs its TOC.
+export function checkTocVersion(addon, folder, toc, tag) {
+  if (toc === null) throw new Error(`${folder} has no TOC.`);
+  const version = tocVersion(toc);
+  if (version === tag || (addon.tocVersion === false && version === '')) return;
+  throw new Error(`${folder} TOC version ${version || '(none)'} does not match ${tag}.`);
+}
+
 export async function buildGitHubEntry(addon, release, asset) {
   const zip = await download(asset.browser_download_url, packageMaxBytes);
   if (zip.length !== asset.size) {
@@ -226,10 +240,7 @@ export async function buildGitHubEntry(addon, release, asset) {
   const folders = packageFolders(entries.map((entry) => entry.name), addon);
   for (const folder of folders) {
     const tocEntry = entries.find((entry) => entry.name === `${folder}/${folder}.toc`);
-    const version = tocEntry ? tocVersion(readZipEntry(zip, tocEntry).toString('utf8')) : '';
-    if (version !== release.tag_name) {
-      throw new Error(`${folder} TOC version ${version || '(none)'} does not match ${release.tag_name}.`);
-    }
+    checkTocVersion(addon, folder, tocEntry ? readZipEntry(zip, tocEntry).toString('utf8') : null, release.tag_name);
   }
 
   const releaseJsonAsset = (release.assets || []).find((candidate) => candidate.name === 'release.json');

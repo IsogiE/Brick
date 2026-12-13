@@ -4,7 +4,7 @@ import { deflateRawSync } from 'node:zlib';
 import {
   catalog, checkSourceFile, encodePath, isCurrentGitHubEntry, isCurrentSourceEntry, listingEntries,
   mapAdditionalFlavors, mapFlavors, newestVersionTag, packageFolders, pkgmetaIgnores, readZipEntry, sameAddons,
-  selectPackageAsset, selectRelease, tocVersion, uploadReleaseAsset, zipEntries
+  selectPackageAsset, selectRelease, tocVersion, checkTocVersion, uploadReleaseAsset, zipEntries
 } from './publish-extra-addons-feed.mjs';
 
 // Builds a small zip with one stored and the rest deflated entries.
@@ -88,6 +88,18 @@ test('reads TOC versions and maps packager flavors', () => {
   assert.deepEqual(mapAdditionalFlavors(bugSack), ['forever']);
   assert.throws(() => mapFlavors({ releases: [{ metadata: [{ flavor: 'forever' }] }] }));
   assert.deepEqual(mapAdditionalFlavors({ releases: [{ metadata: [{ flavor: 'mainline' }] }] }), []);
+});
+
+test('a TOC must name the release unless the addon ships no version line', () => {
+  const bugsack = byId('bugsack');
+  const media = byId('weakauras-sharedmedia');
+  assert.doesNotThrow(() => checkTocVersion(bugsack, 'BugSack', '## Version: v1\n', 'v1'));
+  assert.throws(() => checkTocVersion(bugsack, 'BugSack', '## Title: BugSack\n', 'v1'));
+  assert.throws(() => checkTocVersion(bugsack, 'BugSack', null, 'v1'));
+  assert.doesNotThrow(() => checkTocVersion(media, 'WeakAuras_SharedMedia', '## Title: WeakAuras SharedMedia\n', '1.0.3'));
+  assert.doesNotThrow(() => checkTocVersion(media, 'WeakAuras_SharedMedia', '## Version: 1.0.3\n', '1.0.3'));
+  assert.throws(() => checkTocVersion(media, 'WeakAuras_SharedMedia', '## Version: 1.0.2\n', '1.0.3'));
+  assert.throws(() => checkTocVersion(media, 'WeakAuras_SharedMedia', null, '1.0.3'));
 });
 
 test('parses Subversion listings and picks the newest numeric tag', () => {
