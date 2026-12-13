@@ -208,6 +208,90 @@ impl Client {
     }
 }
 
+impl Client {
+    /// One pull's boss casts, enemy casters, ability names and phase changes.
+    pub(super) fn live_boss(
+        &mut self,
+        access: &crate::guild::Access,
+        pull: &Pull,
+    ) -> Result<Value, String> {
+        let path = format!(
+            "/v1/warcraftlogs/live/boss?report={}&fight={}",
+            pull.report, pull.id
+        );
+        let window = (
+            pull.report_start_ms.saturating_sub(DAY),
+            pull.end_ms.saturating_add(DAY),
+        );
+        for attempt in 0..2 {
+            self.live_proven(access, window, false)?;
+            let (status, body) = self.live_send(access, Method::GET, &path, None)?;
+            if proof_required(status, &body) && attempt == 0 {
+                self.live_proofs.forget(&access.cache_id());
+                continue;
+            }
+            if status != 200 {
+                return Err(server_message(status, &body));
+            }
+            if body["report"] != pull.report.as_str() || body["fight"].as_u64() != Some(pull.id) {
+                return Err(UNAVAILABLE.into());
+            }
+            return Ok(body);
+        }
+        Err(UNAVAILABLE.into())
+    }
+
+    /// The officers' notes for one boss and difficulty, shared by the guild.
+    pub(crate) fn boss_notes(
+        &mut self,
+        access: &crate::guild::Access,
+        encounter: u64,
+        difficulty: u64,
+    ) -> Result<crate::boss_timeline::BossNotes, String> {
+        let path = format!("/v1/boss-notes?encounter={encounter}&difficulty={difficulty}");
+        let (status, body) = self.live_send(access, Method::GET, &path, None)?;
+        notes_answer(status, &body, encounter, difficulty)
+    }
+
+    /// Replaces one boss's notes; the server refuses a stale revision or a non-officer.
+    pub(crate) fn save_boss_notes(
+        &mut self,
+        access: &crate::guild::Access,
+        notes: &crate::boss_timeline::BossNotes,
+    ) -> Result<crate::boss_timeline::BossNotes, String> {
+        let path = format!("/v1/boss-notes/{}/{}", notes.encounter, notes.difficulty);
+        let body = json!({
+            "revision": notes.revision,
+            "notes": notes.notes.iter().map(|note| json!({ "atMs": note.at_ms, "text": note.text })).collect::<Vec<_>>(),
+        });
+        let (status, answer) = self.live_send(access, Method::PUT, &path, Some(body))?;
+        notes_answer(status, &answer, notes.encounter, notes.difficulty)
+    }
+}
+
+fn notes_answer(
+    status: u16,
+    body: &Value,
+    encounter: u64,
+    difficulty: u64,
+) -> Result<crate::boss_timeline::BossNotes, String> {
+    if status != 200 {
+        return Err(match status {
+            403 => "Only officers can change boss notes.".into(),
+            404 => "Boss notes aren't available on Brick Server yet.".into(),
+            429 | 503 => super::rate_limit::THROTTLED.into(),
+            _ => body["error"]
+                .as_str()
+                .filter(|message| !message.is_empty() && message.len() <= 200)
+                .map(str::to_owned)
+                .unwrap_or_else(|| "Couldn't load boss notes. Brick will retry shortly.".into()),
+        });
+    }
+    crate::boss_timeline::BossNotes::parse(body)
+        .filter(|notes| notes.encounter == encounter && notes.difficulty == difficulty)
+        .ok_or_else(|| "Couldn't load boss notes. Brick will retry shortly.".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,6 +407,73 @@ mod tests {
         assert_eq!(
             client.live_events(&access(), &pull, &[]).unwrap_err(),
             UNAVAILABLE
+        );
+    }
+
+    fn boss_pull() -> Pull {
+        Pull {
+            report: "AbCdEfGh12345678".into(),
+            id: 4,
+            encounter: 3001,
+            difficulty: 5,
+            friendly_players: None,
+            report_start_ms: 10 * DAY,
+            remaining: None,
+            name: "Boss".into(),
+            kill: false,
+            last_phase: None,
+            last_phase_is_intermission: false,
+            start_ms: 10 * DAY + 1,
+            end_ms: 10 * DAY + 2,
+            seconds: 0,
+        }
+    }
+
+    #[test]
+    fn boss_events_are_matched_to_the_requested_pull() {
+        let (mut client, calls) = client(vec![
+            (200, json!({"reports":1})),
+            (200, json!({"report":"AbCdEfGh12345678","fight":4,"casts":[]})),
+            (200, json!({"report":"AbCdEfGh12345678","fight":5})),
+        ]);
+        assert_eq!(client.live_boss(&access(), &boss_pull()).unwrap()["fight"], 4);
+        assert_eq!(
+            calls.lock().unwrap()[1].1,
+            "/v1/warcraftlogs/live/boss?report=AbCdEfGh12345678&fight=4"
+        );
+        assert_eq!(
+            client.live_boss(&access(), &boss_pull()).unwrap_err(),
+            UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn boss_notes_are_read_and_saved_for_one_boss_and_difficulty() {
+        let answer = json!({"encounter":3001,"difficulty":5,"revision":2,"canEdit":true,
+            "notes":[{"atMs":80000,"text":"Pain point"}]});
+        let (mut client, calls) = client(vec![
+            (200, answer.clone()),
+            (200, json!({"encounter":3001,"difficulty":5,"revision":3,"canEdit":true,"notes":[]})),
+            (403, json!({"error":"Only officers can change boss notes."})),
+            (200, json!({"encounter":3001,"difficulty":4,"revision":0,"notes":[]})),
+        ]);
+        let notes = client.boss_notes(&access(), 3001, 5).unwrap();
+        assert_eq!((notes.revision, notes.notes.len(), notes.can_edit), (2, 1, true));
+        let saved = client.save_boss_notes(&access(), &notes.without(0)).unwrap();
+        assert_eq!((saved.revision, saved.notes.len()), (3, 0));
+        assert_eq!(
+            client.save_boss_notes(&access(), &notes).unwrap_err(),
+            "Only officers can change boss notes."
+        );
+        // An answer for another difficulty is never shown for this one.
+        assert!(client.boss_notes(&access(), 3001, 5).is_err());
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls[0].1, "/v1/boss-notes?encounter=3001&difficulty=5");
+        assert_eq!((calls[1].0.clone(), calls[1].1.as_str()), (Method::PUT, "/v1/boss-notes/3001/5"));
+        assert_eq!(calls[1].2, Some(json!({"revision":2,"notes":[]})));
+        assert_eq!(
+            calls[2].2,
+            Some(json!({"revision":2,"notes":[{"atMs":80000,"text":"Pain point"}]}))
         );
     }
 }

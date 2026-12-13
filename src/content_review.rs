@@ -386,7 +386,7 @@ mod tests {
     fn estimated_playback_gets_events_before_a_new_signature_export() {
         let (mut ui, _) = viewer();
         assert!(matches!(ui.next_action(), Some(Action::Events(..))));
-        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives];
+        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
         assert!(matches!(ui.next_action(), Some(Action::ContentSubmit(..))));
     }
     #[test]

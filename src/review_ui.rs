@@ -1,6 +1,7 @@
 #[path = "content_review.rs"]
 pub(crate) mod content_review;
 use crate::{
+    boss_timeline::{self, BossNotes, BossPicks},
     defensives::{self, DefensiveGroup},
     discord_auth,
     stream_player::{PlaybackCommand, PlaybackState},
@@ -20,6 +21,13 @@ const ACCENT: Color32 = Color32::from_rgb(244, 100, 56);
 const MUTED: Color32 = Color32::from_rgb(145, 155, 173);
 const WARNING: Color32 = Color32::from_rgb(230, 184, 96);
 const DEATH: Color32 = Color32::from_rgb(237, 82, 93);
+const BOSS: Color32 = Color32::from_rgb(232, 128, 80);
+const NOTE: Color32 = Color32::from_rgb(240, 214, 104);
+const PHASE: Color32 = Color32::from_rgb(120, 128, 150);
+// Shared notes are re-read this often while a pull is open, so an officer's
+// change reaches everyone without reopening anything.
+const NOTES_SYNC: Duration = Duration::from_secs(15);
+const NOTES_RETRY: Duration = Duration::from_secs(30);
 
 static PEER_METADATA_RUNNING: AtomicBool = AtomicBool::new(false);
 struct PeerMetadataPermit;
@@ -62,6 +70,8 @@ enum Action {
     Disconnect,
     Events(Pull, EventKind),
     SaveCooldowns(defensives::Preferences),
+    Notes(u64, u64),
+    SaveNotes(BossNotes),
     Report(String),
     ContentSubmit(
         Pull,
@@ -75,6 +85,7 @@ enum Data {
     Authentication,
     Events(String, EventKind, Vec<RaidEvent>, defensives::Preferences),
     Cooldowns(defensives::Preferences),
+    Notes(BossNotes),
     Content(crate::content_alignment::Ticket, Option<Review>),
 }
 type Outcome = (u64, String, Result<Data, String>, bool);
@@ -240,6 +251,19 @@ pub struct ReviewUi {
     provider_observation: Option<(Instant, f64)>,
     provider_seek_generation: Option<u64>,
     provider_seek_pending: bool,
+    /// Which logged boss abilities the boss row shows; loaded on first use.
+    boss_picks: Option<BossPicks>,
+    boss_picker_open: bool,
+    /// The side panel's Notes tab, beside the event kinds.
+    notes_tab: bool,
+    notes: Option<BossNotes>,
+    notes_read_at: Option<(u64, u64, Instant)>,
+    notes_save: Option<BossNotes>,
+    notes_error: Option<String>,
+    note_time: String,
+    note_text: String,
+    /// The playback position in pull time, as the timeline last drew it.
+    pull_clock: Option<f64>,
 }
 
 impl Default for ReviewUi {
@@ -305,6 +329,16 @@ impl Default for ReviewUi {
             provider_observation: None,
             provider_seek_generation: None,
             provider_seek_pending: false,
+            boss_picks: None,
+            boss_picker_open: false,
+            notes_tab: false,
+            notes: None,
+            notes_read_at: None,
+            notes_save: None,
+            notes_error: None,
+            note_time: String::new(),
+            note_text: String::new(),
+            pull_clock: None,
         }
     }
 }
@@ -829,6 +863,14 @@ impl ReviewUi {
                                 self.cooldown_editor = None;
                                 self.cooldown_notice = None;
                             }
+                            // A read that raced an officer's own pending save keeps their edit.
+                            Ok(Data::Notes(_)) if self.notes_save.is_some() => {}
+                            Ok(Data::Notes(notes)) => {
+                                self.notes_read_at =
+                                    Some((notes.encounter, notes.difficulty, Instant::now()));
+                                self.notes_error = None;
+                                self.notes = Some(notes);
+                            }
                             Ok(Data::Events(key, kind, events, preferences)) => {
                                 self.accept_cooldown_preferences(preferences);
                                 if self.pull.as_ref().is_some_and(|p| pull_key(p) == key) {
@@ -860,6 +902,14 @@ impl ReviewUi {
                                     }
                                 } else if matches!(action, Some(Action::SaveCooldowns(_))) {
                                     self.cooldown_notice = Some(error);
+                                } else if let Some(Action::Notes(encounter, difficulty)) = action {
+                                    self.notes_read_at =
+                                        Some((encounter, difficulty, Instant::now()));
+                                    self.notes_error = Some(error);
+                                } else if matches!(action, Some(Action::SaveNotes(_))) {
+                                    // Re-read at once: a refused save is often a newer revision.
+                                    self.notes_read_at = None;
+                                    self.notes_error = Some(error);
                                 } else {
                                     if matches!(action, Some(Action::Refresh | Action::Report(..)))
                                     {
@@ -910,6 +960,12 @@ impl ReviewUi {
                             {
                                 self.record_event_failure(kind, message.into());
                             }
+                        } else if let Some(Action::Notes(encounter, difficulty)) = action {
+                            self.notes_read_at = Some((encounter, difficulty, Instant::now()));
+                            self.notes_error = Some("Couldn't load boss notes. Brick will retry shortly.".into());
+                        } else if matches!(action, Some(Action::SaveNotes(_))) {
+                            self.notes_read_at = None;
+                            self.notes_error = Some("The note wasn't saved. Try again.".into());
                         } else {
                             if matches!(action, Some(Action::Refresh | Action::Report(..))) {
                                 self.refresh_failures = self.refresh_failures.saturating_add(1);
@@ -944,6 +1000,8 @@ impl ReviewUi {
         if self.work.is_none() {
             if let Some(preferences) = self.cooldown_save.take() {
                 self.start(ctx, stream, Action::SaveCooldowns(preferences));
+            } else if let Some(notes) = self.notes_save.take() {
+                self.start(ctx, stream, Action::SaveNotes(notes));
             }
         }
         if let Some(action) = self.next_action() {
@@ -960,7 +1018,8 @@ impl ReviewUi {
                     .max(Duration::from_millis(250))
             });
             let retry = self.event_retry_after();
-            ctx.request_repaint_after(retry.map_or(wait, |retry| wait.min(retry)));
+            let wait = retry.map_or(wait, |retry| wait.min(retry));
+            ctx.request_repaint_after(self.notes_sync_after().map_or(wait, |notes| wait.min(notes)));
         }
         changed
     }
@@ -1066,7 +1125,7 @@ impl ReviewUi {
         }
         // An open player should get its review events before exporting a new
         // alignment signature. Metadata preparation has no selected event list.
-        let missing = [EventKind::Deaths, EventKind::Defensives]
+        let missing = [EventKind::Deaths, EventKind::Defensives, EventKind::Boss]
             .into_iter()
             .find(|kind| {
                 !self.loaded_events.contains(kind)
@@ -1085,8 +1144,71 @@ impl ReviewUi {
         {
             Some(Action::Refresh)
         } else {
-            None
+            // Shared notes are the lowest priority read; a busy worker only delays them.
+            self.notes_due()
+                .map(|(encounter, difficulty)| Action::Notes(encounter, difficulty))
         }
+    }
+
+    /// The open pull's boss, when its shared notes are due a (re)read.
+    fn notes_due(&self) -> Option<(u64, u64)> {
+        if !self.active || self.metadata_only {
+            return None;
+        }
+        let pull = self.pull.as_ref()?;
+        let boss = (pull.encounter, pull.difficulty);
+        let due = match self.notes_read_at {
+            Some((encounter, difficulty, at)) if (encounter, difficulty) == boss => {
+                let every = if self.notes_error.is_some() {
+                    NOTES_RETRY
+                } else {
+                    NOTES_SYNC
+                };
+                at.elapsed() >= every
+            }
+            _ => true,
+        };
+        due.then_some(boss)
+    }
+
+    fn notes_sync_after(&self) -> Option<Duration> {
+        if self.notes_due().is_some() {
+            return Some(Duration::from_millis(250));
+        }
+        let (_, _, at) = self.notes_read_at?;
+        self.pull.as_ref()?;
+        let every = if self.notes_error.is_some() {
+            NOTES_RETRY
+        } else {
+            NOTES_SYNC
+        };
+        Some(every.saturating_sub(at.elapsed()).max(Duration::from_millis(250)))
+    }
+
+    /// The shared notes of the open pull's boss, once read.
+    fn current_notes(&self) -> Option<&BossNotes> {
+        let pull = self.pull.as_ref()?;
+        self.notes
+            .as_ref()
+            .filter(|notes| (notes.encounter, notes.difficulty) == (pull.encounter, pull.difficulty))
+    }
+
+    /// Tests that check other reads treat the open boss's notes as just read.
+    #[cfg(test)]
+    fn settle_notes(&mut self) {
+        if let Some(pull) = &self.pull {
+            self.notes_read_at = Some((pull.encounter, pull.difficulty, Instant::now()));
+        }
+    }
+
+    fn picks(&mut self) -> &mut BossPicks {
+        self.boss_picks.get_or_insert_with(|| {
+            if cfg!(test) {
+                BossPicks::default()
+            } else {
+                BossPicks::load()
+            }
+        })
     }
 
     fn accept_review(&mut self, mut review: Review) -> bool {
@@ -1347,6 +1469,12 @@ impl ReviewUi {
                     Action::SaveCooldowns(preferences) => client
                         .save_cooldown_preferences(&token, preferences)
                         .map(Data::Cooldowns),
+                    Action::Notes(encounter, difficulty) => client
+                        .boss_notes(&token, encounter, difficulty)
+                        .map(Data::Notes),
+                    Action::SaveNotes(notes) => {
+                        client.save_boss_notes(&token, &notes).map(Data::Notes)
+                    }
                 };
                 connected = client.connected();
                 result
@@ -1414,13 +1542,27 @@ impl ReviewUi {
     }
 
     fn timeline_grid_height(&self) -> f32 {
-        let lanes = 1 + DefensiveGroup::ALL
-            .into_iter()
-            .filter(|group| {
-                self.cooldowns.visible(*group) && self.cooldowns.has_enabled_spells(*group)
-            })
-            .count();
+        let lanes = 1
+            + usize::from(self.boss_lane())
+            + usize::from(self.notes_lane())
+            + DefensiveGroup::ALL
+                .into_iter()
+                .filter(|group| {
+                    self.cooldowns.visible(*group) && self.cooldowns.has_enabled_spells(*group)
+                })
+                .count();
         20.0 + lanes as f32 * 22.0
+    }
+
+    /// The boss row shows unless the member turned it off.
+    fn boss_lane(&self) -> bool {
+        self.pull.is_some() && self.boss_picks.as_ref().is_none_or(|picks| !picks.hide_row)
+    }
+
+    /// The notes row shows when the boss has notes, and always for officers.
+    fn notes_lane(&self) -> bool {
+        self.current_notes()
+            .is_some_and(|notes| !notes.notes.is_empty() || notes.can_edit)
     }
 
     fn select(&mut self, pull: Pull) {
@@ -2028,6 +2170,8 @@ impl ReviewUi {
         if self.work.is_none() {
             if let Some(preferences) = self.cooldown_save.take() {
                 self.start(ui.ctx(), Some(stream), Action::SaveCooldowns(preferences));
+            } else if let Some(notes) = self.notes_save.take() {
+                self.start(ui.ctx(), Some(stream), Action::SaveNotes(notes));
             }
         }
         if action.stream.is_some() {
@@ -2186,6 +2330,10 @@ impl ReviewUi {
             .map(|seconds| seconds - video_start)
             .unwrap_or(0.0);
         let current = elapsed.clamp(0.0, duration);
+        if display_position.is_some() {
+            self.pull_clock = Some(current);
+        }
+        self.picks();
         let mut command = None;
         let playing = !state.blocked && playback_intent(state, self.playback.as_ref());
         let replay = confirmed_position.is_some() && elapsed >= duration && !self.aligning;
@@ -2302,6 +2450,7 @@ impl ReviewUi {
             );
         }
         let lanes = [
+            ("Boss", None, BOSS),
             ("Deaths", None, DEATH),
             (
                 "Personal defensives",
@@ -2330,16 +2479,33 @@ impl ReviewUi {
             ),
         ];
         let mut chosen = None;
+        let mut note_seek = None;
+        let notes = self
+            .notes_lane()
+            .then(|| self.current_notes().cloned())
+            .flatten();
+        if let Some(notes) = &notes {
+            note_seek = self.draw_notes_lane(ui, rect, grid, &pull, duration, notes);
+        }
+        let first_lane = usize::from(notes.is_some());
+        let encounter = pull.encounter;
+        let picks = self.boss_picks.clone().unwrap_or_default();
+        let boss_lane = self.boss_lane();
+        let painter = ui.painter();
         for (lane, (label, group, color)) in lanes
             .iter()
-            .filter(|(_, group, _)| {
+            .filter(|(label, group, _)| {
+                if *label == "Boss" {
+                    return boss_lane;
+                }
                 group.is_none_or(|group| {
                     self.cooldowns.visible(group) && self.cooldowns.has_enabled_spells(group)
                 })
             })
             .enumerate()
         {
-            let y = grid.top() + lane as f32 * 22.0 + 11.0;
+            let boss = *label == "Boss";
+            let y = grid.top() + (lane + first_lane) as f32 * 22.0 + 11.0;
             painter.text(
                 egui::pos2(rect.left(), y),
                 egui::Align2::LEFT_CENTER,
@@ -2360,20 +2526,35 @@ impl ReviewUi {
                 .events
                 .iter()
                 .filter(|event| {
-                    event.group == *group && (group.is_some() || event.kind == EventKind::Deaths)
+                    if boss {
+                        picks.shown(encounter, event)
+                    } else {
+                        event.group == *group
+                            && (group.is_some() || event.kind == EventKind::Deaths)
+                    }
                 })
                 .collect();
-            if events.is_empty()
-                && self.loaded_events.contains(&if group.is_none() {
-                    EventKind::Deaths
-                } else {
-                    EventKind::Defensives
-                })
-            {
+            let lane_kind = if boss {
+                EventKind::Boss
+            } else if group.is_none() {
+                EventKind::Deaths
+            } else {
+                EventKind::Defensives
+            };
+            if events.is_empty() && self.loaded_events.contains(&lane_kind) {
+                let logged = boss
+                    && self
+                        .events
+                        .iter()
+                        .any(|event| event.kind == EventKind::Boss && event.phase.is_none());
                 painter.text(
                     egui::pos2(grid.left() + 7.0, y),
                     egui::Align2::LEFT_CENTER,
-                    "None recorded",
+                    if logged {
+                        "No abilities picked"
+                    } else {
+                        "None recorded"
+                    },
                     egui::FontId::proportional(10.0),
                     MUTED,
                 );
@@ -2458,6 +2639,25 @@ impl ReviewUi {
                 });
             }
         }
+        // Phase changes from the log run across every row, named as Warcraft Logs names them.
+        if boss_lane {
+            for event in self.events.iter().filter(|event| event.phase.is_some()) {
+                let x = grid.left()
+                    + ((event.at_ms - pull.start_ms) as f64 / 1000.0 / duration) as f32
+                        * grid.width();
+                painter.line_segment(
+                    [egui::pos2(x, grid.top()), egui::pos2(x, grid.bottom())],
+                    egui::Stroke::new(1.0_f32, PHASE),
+                );
+                painter.text(
+                    egui::pos2(x + 3.0, grid.bottom() - 2.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    &event.ability,
+                    egui::FontId::proportional(9.0),
+                    PHASE,
+                );
+            }
+        }
         // Keep the cursor at the requested moment while seeking. Actual footage
         // outside the pull still has its true elapsed label and no clamped cursor.
         if self.scrub.is_some()
@@ -2469,8 +2669,12 @@ impl ReviewUi {
                 egui::Stroke::new(1.5_f32, Color32::WHITE),
             );
         }
-        if let Some(event) = chosen {
+        if let Some(at_ms) = note_seek {
+            self.notes_tab = true;
+            command = self.seek_absolute(at_ms);
+        } else if let Some(event) = chosen {
             self.kind = event.kind;
+            self.notes_tab = false;
             self.search.clear();
             self.scroll_to_event = true;
             self.show_all_deaths = true;
@@ -2489,6 +2693,200 @@ impl ReviewUi {
             }
         }
         command.or_else(|| self.pause_at_pull_end(state))
+    }
+
+    /// The Notes tab: everyone reads the boss's notes; officers add and remove them.
+    fn draw_notes_panel(&mut self, ui: &mut egui::Ui) -> Option<PlaybackCommand> {
+        let pull = self.pull.clone()?;
+        let Some(notes) = self.current_notes().cloned() else {
+            match &self.notes_error {
+                Some(error) => {
+                    ui.label(RichText::new(error).small().color(MUTED));
+                }
+                None => {
+                    ui.spinner();
+                }
+            }
+            return None;
+        };
+        let saving = self.notes_save.is_some()
+            || matches!(self.work_action, Some(Action::SaveNotes(_)));
+        if notes.can_edit {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.note_time)
+                        .hint_text("1:20")
+                        .desired_width(52.0),
+                );
+                if ui
+                    .add_enabled(self.pull_clock.is_some(), egui::Button::new("Now"))
+                    .on_hover_text("Use the video's current time")
+                    .clicked()
+                {
+                    if let Some(seconds) = self.pull_clock {
+                        self.note_time = clock(seconds);
+                    }
+                }
+            });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.note_text)
+                    .hint_text("What to watch for")
+                    .char_limit(boss_timeline::MAX_NOTE_TEXT)
+                    .desired_width(f32::INFINITY),
+            );
+            if ui
+                .add_enabled(!saving, egui::Button::new("Add note"))
+                .clicked()
+            {
+                let added = boss_timeline::parse_clock(&self.note_time)
+                    .ok_or_else(|| "Enter a time like 1:20.".to_string())
+                    .and_then(|at_ms| notes.with_note(at_ms, &self.note_text));
+                match added {
+                    Ok(next) => {
+                        self.notes = Some(next.clone());
+                        self.notes_save = Some(next);
+                        self.note_text.clear();
+                        self.notes_error = None;
+                    }
+                    Err(error) => self.notes_error = Some(error),
+                }
+            }
+        }
+        if let Some(error) = &self.notes_error {
+            ui.label(RichText::new(error).small().color(DEATH));
+        }
+        ui.separator();
+        if notes.notes.is_empty() {
+            ui.small("No notes for this boss yet.");
+        }
+        let mut seek = None;
+        let mut remove = None;
+        egui::ScrollArea::vertical()
+            .id_salt(("boss-notes", notes.encounter, notes.difficulty))
+            .max_height(ui.available_height().max(0.0))
+            .show(ui, |ui| {
+                for (index, note) in notes.notes.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(clock(note.at_ms as f64 / 1000.0))
+                                .small()
+                                .color(MUTED),
+                        );
+                        if notes.can_edit
+                            && ui
+                                .add_enabled(!saving, egui::Button::new("Remove").small())
+                                .clicked()
+                        {
+                            remove = Some(index);
+                        }
+                        if ui
+                            .add(egui::Label::new(&note.text).sense(egui::Sense::click()))
+                            .on_hover_text("Click to watch this moment")
+                            .clicked()
+                        {
+                            seek = Some(pull.start_ms + note.at_ms);
+                        }
+                    });
+                }
+            });
+        if let Some(index) = remove {
+            let next = notes.without(index);
+            self.notes = Some(next.clone());
+            self.notes_save = Some(next);
+            self.notes_error = None;
+        }
+        seek.and_then(|at_ms| self.seek_absolute(at_ms))
+    }
+
+    /// The officers' notes for this boss as markers at their fight times.
+    fn draw_notes_lane(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        grid: egui::Rect,
+        pull: &Pull,
+        duration: f64,
+        notes: &BossNotes,
+    ) -> Option<i64> {
+        let painter = ui.painter();
+        let y = grid.top() + 11.0;
+        painter.text(
+            egui::pos2(rect.left(), y),
+            egui::Align2::LEFT_CENTER,
+            "Notes",
+            egui::FontId::proportional(11.0),
+            NOTE,
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(grid.left(), y - 11.0),
+                egui::pos2(grid.right(), y + 11.0),
+            ),
+            3.0,
+            Color32::from_rgba_unmultiplied(NOTE.r(), NOTE.g(), NOTE.b(), 10),
+        );
+        if notes.notes.is_empty() {
+            painter.text(
+                egui::pos2(grid.left() + 7.0, y),
+                egui::Align2::LEFT_CENTER,
+                "No notes yet",
+                egui::FontId::proportional(10.0),
+                MUTED,
+            );
+            return None;
+        }
+        let mut clusters: Vec<(f32, Vec<&boss_timeline::BossNote>)> = Vec::new();
+        for note in &notes.notes {
+            let seconds = note.at_ms as f64 / 1000.0;
+            if seconds > duration {
+                continue;
+            }
+            let x = grid.left() + (seconds / duration) as f32 * grid.width();
+            match clusters.last_mut().filter(|(last, _)| x - *last < 17.0) {
+                Some((_, cluster)) => cluster.push(note),
+                None => clusters.push((x, vec![note])),
+            }
+        }
+        let mut seek = None;
+        for (n, (x, cluster)) in clusters.iter().enumerate() {
+            let center = egui::pos2(*x, y);
+            let marker = ui.interact(
+                egui::Rect::from_center_size(center, egui::vec2(20.0, 24.0)),
+                ui.id().with(("note", n, cluster[0].at_ms)),
+                egui::Sense::click(),
+            );
+            let size = if marker.hovered() || marker.has_focus() {
+                8.0
+            } else {
+                6.0
+            };
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    center + egui::vec2(0.0, -size),
+                    center + egui::vec2(size, 0.0),
+                    center + egui::vec2(0.0, size),
+                    center + egui::vec2(-size, 0.0),
+                ],
+                NOTE,
+                egui::Stroke::NONE,
+            ));
+            let text = cluster
+                .iter()
+                .map(|note| format!("{}  {}", clock(note.at_ms as f64 / 1000.0), note.text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            marker.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text.clone())
+            });
+            if marker.clicked() {
+                seek = Some(pull.start_ms + cluster[0].at_ms);
+            }
+            marker.on_hover_ui(|ui| {
+                ui.label(&text);
+                ui.small("Click to watch this moment");
+            });
+        }
+        seek
     }
 
     fn reset_playback_range(&mut self) {
@@ -2934,25 +3332,45 @@ impl ReviewUi {
             );
             return None;
         }
-        ui.horizontal(|ui| {
-            for kind in [EventKind::Deaths, EventKind::Defensives] {
+        self.picks();
+        let picks = self.boss_picks.clone().unwrap_or_default();
+        let encounter = self.pull.as_ref().map_or(0, |pull| pull.encounter);
+        ui.horizontal_wrapped(|ui| {
+            for kind in [EventKind::Deaths, EventKind::Defensives, EventKind::Boss] {
                 let count = self
                     .events
                     .iter()
-                    .filter(|event| {
-                        event.kind == kind
-                            && (kind == EventKind::Deaths
-                                || event.group == Some(self.cooldown_filter))
+                    .filter(|event| match kind {
+                        EventKind::Boss => picks.shown(encounter, event),
+                        EventKind::Deaths => event.kind == kind,
+                        EventKind::Defensives => {
+                            event.kind == kind && event.group == Some(self.cooldown_filter)
+                        }
                     })
                     .count();
                 if ui
-                    .selectable_label(self.kind == kind, format!("{} ({count})", kind.label()))
+                    .selectable_label(
+                        !self.notes_tab && self.kind == kind,
+                        format!("{} ({count})", kind.label()),
+                    )
                     .clicked()
                 {
                     self.kind = kind;
+                    self.notes_tab = false;
+                }
+            }
+            if let Some(count) = self.current_notes().map(|notes| notes.notes.len()) {
+                if ui
+                    .selectable_label(self.notes_tab, format!("Notes ({count})"))
+                    .clicked()
+                {
+                    self.notes_tab = true;
                 }
             }
         });
+        if self.notes_tab {
+            return self.draw_notes_panel(ui);
+        }
         ui.add(
             egui::TextEdit::singleline(&mut self.search)
                 .hint_text("Find a player or spell")
@@ -2980,6 +3398,47 @@ impl ReviewUi {
                     self.show_all_deaths = !self.show_all_deaths;
                 }
             });
+        } else if self.kind == EventKind::Boss {
+            let logged = boss_timeline::logged_abilities(&self.events);
+            ui.horizontal(|ui| {
+                let mut shown = !picks.hide_row;
+                if ui.checkbox(&mut shown, "Show in timeline").changed() {
+                    self.picks().hide_row = !shown;
+                    let _ = self.picks().save();
+                }
+                if ui
+                    .add_enabled(
+                        !logged.is_empty(),
+                        egui::Button::new(if self.boss_picker_open {
+                            "Done"
+                        } else {
+                            "Abilities"
+                        }),
+                    )
+                    .on_hover_text("Pick which of this boss's abilities show")
+                    .clicked()
+                {
+                    self.boss_picker_open = !self.boss_picker_open;
+                }
+            });
+            if self.boss_picker_open {
+                egui::ScrollArea::vertical()
+                    .id_salt(("boss-abilities", encounter))
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for entry in &logged {
+                            let mut on = picks.shown(encounter, &entry.sample);
+                            let label = format!(
+                                "{} · {} ({})",
+                                entry.sample.ability, entry.sample.actor, entry.count
+                            );
+                            if ui.checkbox(&mut on, label).changed() {
+                                self.picks().set(encounter, &entry.sample, on);
+                                let _ = self.picks().save();
+                            }
+                        }
+                    });
+            }
         } else {
             let selector = egui::ComboBox::from_id_salt("cooldown-category")
                 .selected_text(self.cooldown_filter.label())
@@ -3076,7 +3535,11 @@ impl ReviewUi {
             .iter()
             .filter(|e| {
                 e.kind == self.kind
-                    && (e.kind == EventKind::Deaths || e.group == Some(self.cooldown_filter))
+                    && match e.kind {
+                        EventKind::Deaths => true,
+                        EventKind::Defensives => e.group == Some(self.cooldown_filter),
+                        EventKind::Boss => e.phase.is_some() || picks.shown(encounter, e),
+                    }
                     && (search.is_empty()
                         || e.actor.to_lowercase().contains(&search)
                         || e.ability.to_lowercase().contains(&search)
@@ -3147,11 +3610,21 @@ impl ReviewUi {
                     text_painter.text(
                         text_rect.min + egui::vec2(0.0, 6.0),
                         egui::Align2::LEFT_TOP,
-                        &event.actor,
+                        if event.phase.is_some() {
+                            &event.ability
+                        } else {
+                            &event.actor
+                        },
                         egui::FontId::proportional(12.0),
-                        class_color(&event.class),
+                        match event.kind {
+                            EventKind::Boss if event.phase.is_some() => PHASE,
+                            EventKind::Boss => BOSS,
+                            _ => class_color(&event.class),
+                        },
                     );
-                    let mut detail = if event.kind == EventKind::Deaths {
+                    let mut detail = if event.phase.is_some() {
+                        "Phase change".into()
+                    } else if event.kind == EventKind::Deaths {
                         "Died".into()
                     } else if let Some(target) = &event.target {
                         format!("{} on {}", event.ability, target)
@@ -3841,7 +4314,9 @@ fn class_color(class: &str) -> Color32 {
 }
 
 fn event_description(event: &RaidEvent) -> String {
-    if event.kind == EventKind::Deaths {
+    if event.phase.is_some() {
+        format!("{} begins", event.ability)
+    } else if event.kind == EventKind::Deaths {
         format!("{} died", event.actor)
     } else {
         let evidence = if event.observed_buff {
@@ -4881,6 +5356,7 @@ mod tests {
                 target: None,
                 kind: EventKind::Deaths,
                 group: None,
+                phase: None,
             };
             let Some(PlaybackCommand::Seek(seconds)) = ui.watch_event(event) else {
                 panic!("An event click must seek and play");
@@ -5314,6 +5790,7 @@ mod tests {
             target: None,
             kind: EventKind::Deaths,
             group: None,
+            phase: None,
         });
         ui.loaded_events.push(EventKind::Deaths);
         review.pulls.clear();
@@ -5381,6 +5858,56 @@ mod tests {
     }
 
     #[test]
+    fn boss_notes_sync_on_their_own_while_a_pull_is_open() {
+        let (review, pull, _) = fixture();
+        let mut ui = ReviewUi::default();
+        ui.review = Some(review);
+        ui.active = true;
+        ui.select(pull.clone());
+        ui.last_attempt = Some(Instant::now());
+        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
+        let boss = (pull.encounter, pull.difficulty);
+        assert!(matches!(ui.next_action(), Some(Action::Notes(e, d)) if (e, d) == boss));
+        let notes = BossNotes {
+            encounter: pull.encounter,
+            difficulty: pull.difficulty,
+            revision: 1,
+            notes: vec![boss_timeline::BossNote { at_ms: 80_000, text: "Pain point".into() }],
+            can_edit: false,
+        };
+        let deliver = |ui: &mut ReviewUi, notes: BossNotes| {
+            let (tx, rx) = mpsc::channel();
+            ui.work = Some(rx);
+            ui.work_action = Some(Action::Notes(notes.encounter, notes.difficulty));
+            tx.send((ui.generation, ui.key.clone(), Ok(Data::Notes(notes)), true))
+                .unwrap();
+            ui.tick(&egui::Context::default(), None);
+        };
+        deliver(&mut ui, notes.clone());
+        assert_eq!(ui.current_notes(), Some(&notes));
+        // Just read: nothing to do until the next sync.
+        assert!(ui.next_action().is_none());
+        assert!(ui.notes_sync_after().unwrap() > Duration::from_secs(10));
+        // Due again after the sync interval, with no reopening.
+        let (e, d, _) = ui.notes_read_at.unwrap();
+        ui.notes_read_at = Some((e, d, Instant::now() - NOTES_SYNC));
+        assert!(matches!(ui.next_action(), Some(Action::Notes(..))));
+        // A raider's timeline gains the notes row only when there are notes.
+        let with_notes = ui.timeline_grid_height();
+        ui.notes = Some(BossNotes { notes: Vec::new(), ..notes.clone() });
+        assert_eq!(with_notes - ui.timeline_grid_height(), 22.0);
+        // An officer always sees it, to add the first note.
+        ui.notes = Some(BossNotes { notes: Vec::new(), can_edit: true, ..notes.clone() });
+        assert_eq!(ui.timeline_grid_height(), with_notes);
+        // A read that races an officer's pending save keeps the edit.
+        let edited = notes.with_note(135_000, "Soak").unwrap();
+        ui.notes = Some(edited.clone());
+        ui.notes_save = Some(edited.clone());
+        deliver(&mut ui, notes.clone());
+        assert_eq!(ui.current_notes(), Some(&edited));
+    }
+
+    #[test]
     fn event_failures_retry_with_backoff_without_blocking_the_other_row() {
         let (review, pull, _) = fixture();
         let mut ui = ReviewUi::default();
@@ -5407,6 +5934,8 @@ mod tests {
         assert!(ui.event_retry_after().unwrap() <= Duration::from_secs(5));
         ui.requested_events.push(EventKind::Defensives);
         ui.loaded_events.push(EventKind::Defensives);
+        ui.loaded_events.push(EventKind::Boss);
+        ui.settle_notes();
         assert!(ui.next_action().is_none());
         ui.event_failures[0].retry_at = Instant::now() - Duration::from_millis(1);
         assert!(matches!(
@@ -5437,7 +5966,7 @@ mod tests {
         ui.active = true;
         ui.select(pull.clone());
         ui.last_attempt = Some(Instant::now());
-        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives];
+        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
         ui.requested_events = ui.loaded_events.clone();
         ui.events = vec![RaidEvent {
             at_ms: pull.start_ms + 1000,
@@ -5451,6 +5980,7 @@ mod tests {
             target_actor_id: None,
             kind: EventKind::Defensives,
             group: Some(DefensiveGroup::Healing),
+            phase: None,
         }];
         let position = ui.playback.as_ref().unwrap().seconds;
         for (rule, expect_fetch, count) in [
@@ -5520,7 +6050,7 @@ mod tests {
         ui.active = true;
         ui.select(pull.clone());
         ui.last_attempt = Some(Instant::now());
-        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives];
+        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
         ui.requested_events = ui.loaded_events.clone();
         ui.events.push(RaidEvent {
             at_ms: pull.start_ms + 1000,
@@ -5534,10 +6064,12 @@ mod tests {
             target_actor_id: None,
             kind: EventKind::Defensives,
             group: Some(DefensiveGroup::Healing),
+            phase: None,
         });
         let mut preferences = ui.cooldowns.clone();
         preferences.hidden_groups.push(DefensiveGroup::Healing);
         assert!(!ui.accept_cooldown_preferences(preferences.clone()));
+        ui.settle_notes();
         assert!(ui.next_action().is_none());
         assert_eq!(ui.events.len(), 1);
         preferences.overrides.insert(
@@ -5647,6 +6179,7 @@ mod tests {
                     target: None,
                     kind: EventKind::Deaths,
                     group: None,
+                    phase: None,
                 }],
                 defensives::Preferences::default(),
             )),
@@ -5711,9 +6244,10 @@ mod tests {
         ui.last_attempt = Some(Instant::now());
         ui.select(pull);
         assert!(matches!(ui.next_action(), Some(Action::Events(..))));
-        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives];
+        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
         assert!(matches!(ui.next_action(), Some(Action::Refresh)));
         ui.last_attempt = Some(Instant::now());
+        ui.settle_notes();
         assert!(
             ui.next_action().is_none(),
             "Do not repeatedly poll a pending alignment"
@@ -5730,8 +6264,9 @@ mod tests {
         let attempted = Instant::now();
         ui.last_attempt = Some(attempted);
         ui.select(pull);
-        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives];
+        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
         assert_eq!(ui.last_attempt, Some(attempted));
+        ui.settle_notes();
         assert!(ui.next_action().is_none());
     }
 
@@ -5772,7 +6307,7 @@ mod tests {
             .content_alignment(&first)
             .is_none());
 
-        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives];
+        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
         assert!(matches!(ui.next_action(), Some(Action::Refresh)));
     }
 
@@ -5891,7 +6426,7 @@ mod tests {
         // These controls start after the selected pull's initial lookup finishes.
         ui.last_attempt = Some(Instant::now());
         ui.range_epoch = provider_test_now();
-        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives];
+        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
         (ui, stream, first, second)
     }
 
@@ -5938,7 +6473,8 @@ mod tests {
             assert_eq!(ui.playback.as_ref().unwrap().seconds, state.seconds);
             assert_eq!(ui.playback.as_ref().unwrap().autoplay, playing);
             assert!(ui.selected_event.is_none());
-            assert_eq!(ui.loaded_events.len(), 2);
+            assert_eq!(ui.loaded_events.len(), 3);
+            ui.settle_notes();
             assert!(
                 ui.next_action().is_none(),
                 "Within-pull seeking uses loaded events"
@@ -5970,11 +6506,11 @@ mod tests {
             assert!(
                 matches!(ui.next_action(), Some(Action::Events(p, EventKind::Deaths)) if p.id == second.id)
             );
-            ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives];
+            ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
             ui.observe_provider_playback(&settled);
             assert_eq!(
                 ui.loaded_events.len(),
-                2,
+                3,
                 "The same sample cannot invalidate events twice"
             );
             let backwards = provider_sample(start + 75.5, playing, 2);
@@ -6219,7 +6755,8 @@ mod tests {
                 Some(PlaybackCommand::SeekPaused(_))
             ));
             assert_eq!(primary.pull.as_ref().unwrap().id, first.id);
-            assert_eq!(primary.loaded_events.len(), 2);
+            assert_eq!(primary.loaded_events.len(), 3);
+            primary.settle_notes();
             assert!(
                 primary.next_action().is_none(),
                 "A same-pull seek keeps its cached event data"
@@ -7422,7 +7959,7 @@ mod tests {
             review_ui.select(pull.clone());
             review_ui.comparing = comparing;
             review_ui.kind = EventKind::Defensives;
-            review_ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives];
+            review_ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
             review_ui.events = (0..8000)
                 .map(|index| {
                     let group = match index % 4 {
@@ -7447,6 +7984,7 @@ mod tests {
                             EventKind::Deaths
                         },
                         group,
+                        phase: None,
                     }
                 })
                 .collect();
@@ -7677,7 +8215,7 @@ mod tests {
         assert_eq!(heights[6], heights[0]);
         assert_eq!(
             grids,
-            vec![130.0, 130.0, 108.0, 108.0, 42.0, 42.0, 130.0, 130.0]
+            vec![152.0, 152.0, 130.0, 130.0, 64.0, 64.0, 152.0, 152.0]
         );
     }
 
@@ -7717,7 +8255,7 @@ mod tests {
         review_ui.cooldown_save = Some(review_ui.cooldowns.clone());
         let mut incoming = defensives::Preferences::default();
         incoming.catalog = Arc::new(defensives::Catalog::parse(br#"{"schemaVersion":1,"revision":"new-policy","spells":[{"id":200183,"name":"Apotheosis","category":"damageReduction","defaultEnabled":true},{"id":1234567,"name":"New raid cooldown","category":"healing","defaultEnabled":true}]}"#).unwrap());
-        review_ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives];
+        review_ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
         review_ui.requested_events = review_ui.loaded_events.clone();
         assert!(review_ui.accept_cooldown_preferences(incoming.clone()));
         assert_eq!(review_ui.cooldowns.classify(200183), None);
@@ -7726,8 +8264,8 @@ mod tests {
             Some(DefensiveGroup::Healing)
         );
         assert!(!review_ui.cooldowns.visible(DefensiveGroup::Healing));
-        assert_eq!(review_ui.loaded_events, vec![EventKind::Deaths]);
-        assert_eq!(review_ui.requested_events, vec![EventKind::Deaths]);
+        assert_eq!(review_ui.loaded_events, vec![EventKind::Deaths, EventKind::Boss]);
+        assert_eq!(review_ui.requested_events, vec![EventKind::Deaths, EventKind::Boss]);
         assert_eq!(
             review_ui
                 .cooldown_editor
@@ -7758,6 +8296,7 @@ mod tests {
             target: None,
             kind: EventKind::Defensives,
             group: Some(DefensiveGroup::Healing),
+            phase: None,
         };
         let mut events = vec![event.clone(); 20_000];
         events[1].ability = "Alternate Name".into();
@@ -7881,6 +8420,7 @@ mod tests {
             target: None,
             kind: EventKind::Defensives,
             group: Some(DefensiveGroup::Healing),
+            phase: None,
         });
         let ctx = egui::Context::default();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -8082,7 +8622,7 @@ mod tests {
                 review_ui.active = true;
                 review_ui.select(pull);
                 review_ui.kind = EventKind::Defensives;
-                review_ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives];
+                review_ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
                 review_ui.cooldown_editor = Some(CooldownEditor::new(
                     Default::default(),
                     &[],
@@ -8123,9 +8663,10 @@ mod tests {
                         target: Some("Another long name ".repeat(5)),
                         kind: EventKind::Defensives,
                         group: Some(DefensiveGroup::External),
+                        phase: None,
                     })
                     .collect();
-                review_ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives];
+                review_ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
                 review_ui.kind = EventKind::Defensives;
                 let ctx = egui::Context::default();
                 ctx.global_style_mut(|style| {
@@ -8206,7 +8747,7 @@ mod tests {
         ui.review.as_mut().unwrap().pulls = std::mem::take(&mut pulls);
         ui.select(late.clone());
         ui.range_epoch = provider_test_now();
-        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives];
+        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
         ui.last_attempt = Some(Instant::now());
         let current = ui.review.as_ref().unwrap().pull_video_start(&late) + 10.0;
         let target = ui.review.as_ref().unwrap().pull_video_start(&early) + 17.375;
@@ -8214,7 +8755,7 @@ mod tests {
         ui.observe_provider_playback(&provider_sample(target, false, 1));
         assert_eq!(ui.pull.as_ref().unwrap().id, early.id);
         assert_eq!(ui.playback.as_ref().unwrap().seconds, target);
-        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives];
+        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
         assert!(
             matches!(ui.next_action(), Some(Action::Refresh)),
             "Provider navigation left the watched early pull waiting for the normal 60-second poll"
@@ -8228,7 +8769,7 @@ mod tests {
         let target = ui.review.as_ref().unwrap().pull_video_start(&second) + 17.375;
         ui.follow_comparison_position(Some(second.clone()), target, false);
         assert_ne!(ui.pull.as_ref().unwrap().id, first.id);
-        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives];
+        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
         assert!(
             matches!(ui.next_action(), Some(Action::Refresh)),
             "Comparison provider navigation skips primary alignment refresh"
@@ -8245,7 +8786,7 @@ mod tests {
         ui.seek_absolute_with_playback(original.start_ms + 37_125, false)
             .unwrap();
         ui.timeline_position = Some(37.125);
-        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives];
+        ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
         let epoch = ui.range_epoch;
         let before = ui.playback.as_ref().unwrap().seconds;
         let mut replacement = original.clone();
