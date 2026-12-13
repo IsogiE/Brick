@@ -154,7 +154,12 @@ pub struct BossNotes {
     pub revision: u64,
     pub notes: Vec<BossNote>,
     pub can_edit: bool,
+    /// Competitor notes only: officers' video nudge per pull id, in ms.
+    pub syncs: BTreeMap<u64, i64>,
 }
+
+/// The largest video nudge the server keeps, either way.
+pub const MAX_SYNC_MS: i64 = 10 * 60 * 1000;
 
 impl BossNotes {
     pub fn parse(body: &Value) -> Option<Self> {
@@ -177,12 +182,26 @@ impl BossNotes {
             })
             .collect::<Option<_>>()?;
         notes.sort_by(|a, b| a.at_ms.cmp(&b.at_ms).then_with(|| a.text.cmp(&b.text)));
+        let syncs = match body.get("syncs") {
+            None => BTreeMap::new(),
+            Some(syncs) => syncs
+                .as_object()?
+                .iter()
+                .map(|(pull, offset)| {
+                    let offset = offset
+                        .as_i64()
+                        .filter(|offset| offset.abs() <= MAX_SYNC_MS && *offset != 0)?;
+                    Some((pull.parse().ok()?, offset))
+                })
+                .collect::<Option<_>>()?,
+        };
         Some(Self {
             encounter: body["encounter"].as_u64()?,
             difficulty: body["difficulty"].as_u64()?,
             revision: body["revision"].as_u64()?,
             notes,
             can_edit: body["canEdit"].as_bool().unwrap_or(false),
+            syncs,
         })
     }
 

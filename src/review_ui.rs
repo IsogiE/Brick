@@ -5884,6 +5884,7 @@ mod tests {
                 at_ms: 80_000,
                 text: "Pain point".into(),
             }],
+            syncs: Default::default(),
             can_edit: false,
         };
         let deliver = |ui: &mut ReviewUi, notes: BossNotes| {
