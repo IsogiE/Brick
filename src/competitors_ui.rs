@@ -232,6 +232,27 @@ enum CheckState {
     Failed,
 }
 
+/// The officer's nudge for one pull on one stream recording.
+fn stream_sync(notes: &BossNotes, pull: &Pull, video: &Video) -> i64 {
+    if let Some(offset) = notes
+        .stream_syncs
+        .get(&pull.id)
+        .and_then(|videos| videos.get(&video.key()))
+    {
+        return *offset;
+    }
+    let first = pull
+        .videos
+        .first()
+        .is_some_and(|first| first.key() == video.key());
+    let moved = notes.stream_syncs.contains_key(&pull.id);
+    if first && !moved {
+        notes.syncs.get(&pull.id).copied().unwrap_or(0)
+    } else {
+        0
+    }
+}
+
 /// Every guild and channel in a setup, to check when it opens.
 fn setup_lookups(setup: Option<&Setup>) -> Vec<competitors::Lookup> {
     let mut lookups = Vec::new();
@@ -789,7 +810,7 @@ impl CompetitorsUi {
                 match result {
                     Ok(notes) if Some(&key) == self.notes_key().as_ref() => {
                         let pull = self.selected_pull().map(|(_, pull)| pull.clone());
-                        let before = pull.as_ref().map(|pull| self.sync_ms(pull.id));
+                        let before = pull.as_ref().map(|pull| self.sync_ms(pull));
                         if let Some(queued) = self.notes_save.as_mut().filter(|_| saving) {
                             // Edits made while this save ran go out next, on
                             // top of what it saved.
@@ -804,7 +825,7 @@ impl CompetitorsUi {
                             self.notes_error = None;
                         }
                         if let Some(pull) = pull {
-                            if before != Some(self.sync_ms(pull.id)) && self.target.is_some() {
+                            if before != Some(self.sync_ms(&pull)) && self.target.is_some() {
                                 let at = self.fight_ms().unwrap_or(0);
                                 let autoplay = self.target.as_ref().is_some_and(|t| t.autoplay);
                                 self.seek_to(&pull, at, autoplay);
@@ -934,7 +955,7 @@ impl CompetitorsUi {
             self.target = None;
             return;
         };
-        let start = video.seconds as i64 * 1000 + STREAM_DELAY_MS + self.sync_ms(pull.id);
+        let start = video.seconds as i64 * 1000 + STREAM_DELAY_MS + self.sync_ms(pull);
         let seconds = ((start + offset_ms).max(0)) as f64 / 1000.0;
         if self.player.is_some() && self.loaded.as_deref() == Some(video.key().as_str()) {
             self.seek = Some(if autoplay {
@@ -955,34 +976,49 @@ impl CompetitorsUi {
         let (_, pull) = self.selected_pull()?;
         let video = self.video_of(pull)?;
         let state = self.player.as_ref()?.playback_state();
-        let start = video.seconds as i64 * 1000 + STREAM_DELAY_MS + self.sync_ms(pull.id);
+        let start = video.seconds as i64 * 1000 + STREAM_DELAY_MS + self.sync_ms(pull);
         (state.ready && self.loaded.as_deref() == Some(video.key().as_str()))
             .then(|| (state.seconds * 1000.0).round() as i64 - start)
             .filter(|ms| *ms >= 0)
     }
 
-    /// An officer's video nudge for one pull, on top of the usual delay.
-    fn sync_ms(&self, pull: u64) -> i64 {
-        self.notes
-            .as_ref()
-            .and_then(|(_, notes, _)| notes.syncs.get(&pull).copied())
-            .unwrap_or(0)
+    /// An officer's video nudge for the pull on the stream now picked, on top
+    /// of the usual delay. Each stream keeps its own; a nudge saved before
+    /// streams had their own belongs to the pull's first stream.
+    fn sync_ms(&self, pull: &Pull) -> i64 {
+        let (Some((_, notes, _)), Some(video)) = (&self.notes, self.video_of(pull)) else {
+            return 0;
+        };
+        stream_sync(notes, pull, video)
     }
 
-    /// Sets one pull's video sync and keeps playing the same moment.
+    /// Sets the pull's video sync on the stream now picked and keeps playing
+    /// the same moment.
     fn set_sync(&mut self, pull: &Pull, offset_ms: i64) {
-        let Some((_, notes, _)) = &self.notes else {
+        let (Some((_, notes, _)), Some(video)) = (&self.notes, self.video_of(pull)) else {
             return;
         };
-        if offset_ms == self.sync_ms(pull.id) {
+        if offset_ms == self.sync_ms(pull) {
             return;
         }
         let mut next = notes.clone();
+        // An older pull-wide nudge moves onto the stream it was set for.
+        if let (Some(old), Some(first)) = (next.syncs.remove(&pull.id), pull.videos.first()) {
+            next.stream_syncs
+                .entry(pull.id)
+                .or_default()
+                .entry(first.key())
+                .or_insert(old);
+        }
         let offset = offset_ms.clamp(-boss_timeline::MAX_SYNC_MS, boss_timeline::MAX_SYNC_MS);
+        let videos = next.stream_syncs.entry(pull.id).or_default();
         if offset == 0 {
-            next.syncs.remove(&pull.id);
+            videos.remove(&video.key());
         } else {
-            next.syncs.insert(pull.id, offset);
+            videos.insert(video.key(), offset);
+        }
+        if videos.is_empty() {
+            next.stream_syncs.remove(&pull.id);
         }
         let at = self.fight_ms().unwrap_or(0);
         self.store_notes(next);
@@ -1553,7 +1589,7 @@ impl CompetitorsUi {
                 if !editing {
                     self.sync_edit = None;
                 }
-                let current = format_sync(self.sync_ms(pull.id));
+                let current = format_sync(self.sync_ms(pull));
                 let mut text = self
                     .sync_edit
                     .as_ref()
@@ -2022,7 +2058,7 @@ impl CompetitorsUi {
                             labelled(ui, "Stream name", 150.0, |ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut pov.name)
-                                        .hint_text("Team stream")
+                                        .hint_text("Guild stream")
                                         .desired_width(150.0)
                                         .char_limit(40),
                                 );
@@ -2772,7 +2808,7 @@ mod tests {
                     { "id": 2, "startMs": 1_788_417_594_682_i64, "endMs": 1_788_417_703_682_i64, "kill": false, "percent": 85.42, "phase": "P1", "videos": [] },
                     { "id": 3, "startMs": 1_788_417_762_324_i64, "endMs": 1_788_418_250_324_i64, "kill": false, "percent": 32.35, "phase": "P3", "videos": [] },
                     { "id": 4, "startMs": 1_788_456_318_991_i64, "endMs": 1_788_456_455_991_i64, "kill": false, "percent": 81, "phase": "P1",
-                      "videos": [{ "pov": "Team stream", "provider": "youtube", "id": "7GfnGVMNexI", "seconds": 2689 }] } ] }
+                      "videos": [{ "pov": "Guild stream", "provider": "youtube", "id": "7GfnGVMNexI", "seconds": 2689 }] } ] }
             ]
         }))
         .unwrap()
@@ -2835,7 +2871,7 @@ mod tests {
         pull.videos.push(second);
         assert_eq!(
             ui.video_of(&pull).map(|video| video.pov.as_str()),
-            Some("Team stream")
+            Some("Guild stream")
         );
         ui.pov = Some("Raider".into());
         assert_eq!(
@@ -2845,7 +2881,7 @@ mod tests {
         pull.videos.truncate(1);
         assert_eq!(
             ui.video_of(&pull).map(|video| video.pov.as_str()),
-            Some("Team stream")
+            Some("Guild stream")
         );
     }
 
@@ -2917,6 +2953,7 @@ mod tests {
             notes: Vec::new(),
             can_edit,
             syncs: Default::default(),
+            stream_syncs: Default::default(),
         }
     }
 
@@ -2949,7 +2986,11 @@ mod tests {
             ui.target.as_ref().map(|target| target.seconds),
             Some(2697.0)
         );
-        assert_eq!(ui.notes_save.as_ref().unwrap().syncs.get(&4), Some(&3000));
+        let video = pull.videos[0].key();
+        assert_eq!(
+            ui.notes_save.as_ref().unwrap().stream_syncs[&4].get(&video),
+            Some(&3000)
+        );
         // A note 80 s into the fight plays 80 s after the nudged start.
         ui.seek_to(&pull, 80_000, true);
         assert_eq!(
@@ -2957,9 +2998,35 @@ mod tests {
             Some(2777.0)
         );
         ui.set_sync(&pull, 0);
-        assert!(ui.notes_save.as_ref().unwrap().syncs.is_empty());
-        // Other pulls keep the usual delay.
-        assert_eq!(ui.sync_ms(2), 0);
+        assert!(ui.notes_save.as_ref().unwrap().stream_syncs.is_empty());
+    }
+
+    #[test]
+    fn each_stream_keeps_its_own_video_sync() {
+        let mut ui = opened();
+        let key = ui.notes_key().unwrap();
+        let pull = ui.selected_pull().unwrap().1.clone();
+        let mut other = pull.clone();
+        let mut player = other.videos[0].clone();
+        player.pov = "PlayerX".into();
+        player.provider = competitors::Provider::Twitch;
+        player.id = "2551234567".into();
+        other.videos.push(player.clone());
+        // A nudge saved before streams had their own stays on the first stream.
+        let mut saved = notes(true);
+        saved.syncs.insert(pull.id, 3000);
+        ui.notes = Some((key, saved, Instant::now()));
+        assert_eq!(ui.sync_ms(&other), 3000);
+        ui.pov = Some("PlayerX".into());
+        assert_eq!(ui.sync_ms(&other), 0);
+        ui.set_sync(&other, -1500);
+        let stored = &ui.notes.as_ref().unwrap().1;
+        assert!(stored.syncs.is_empty());
+        assert_eq!(stored.stream_syncs[&pull.id][&player.key()], -1500);
+        assert_eq!(stored.stream_syncs[&pull.id][&pull.videos[0].key()], 3000);
+        assert_eq!(ui.sync_ms(&other), -1500);
+        ui.pov = None;
+        assert_eq!(ui.sync_ms(&other), 3000);
     }
 
     #[test]
@@ -2972,6 +3039,14 @@ mod tests {
         assert_eq!(
             notes.syncs.into_iter().collect::<Vec<_>>(),
             [(4, 3000), (9, -2000)]
+        );
+        let stream = json!({
+            "encounter": 3492, "difficulty": 5, "revision": 2, "notes": [], "syncs": {},
+            "streamSyncs": { "4": { "youtube/7GfnGVMNexI": 2500 } },
+        });
+        assert_eq!(
+            BossNotes::parse(&stream).unwrap().stream_syncs[&4]["youtube/7GfnGVMNexI"],
+            2500
         );
         // Our own boss notes have none.
         let own = json!({ "encounter": 3492, "difficulty": 5, "revision": 2, "notes": [] });

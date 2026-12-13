@@ -156,6 +156,9 @@ pub struct BossNotes {
     pub can_edit: bool,
     /// Competitor notes only: officers' video nudge per pull id, in ms.
     pub syncs: BTreeMap<u64, i64>,
+    /// Competitor notes only: the nudge per pull and stream recording
+    /// ("youtube/<id>"), since each stream has its own delay.
+    pub stream_syncs: BTreeMap<u64, BTreeMap<String, i64>>,
 }
 
 /// The largest video nudge the server keeps, either way.
@@ -195,6 +198,26 @@ impl BossNotes {
                 })
                 .collect::<Option<_>>()?,
         };
+        let stream_syncs = match body.get("streamSyncs") {
+            None => BTreeMap::new(),
+            Some(syncs) => syncs
+                .as_object()?
+                .iter()
+                .map(|(pull, videos)| {
+                    let videos = videos
+                        .as_object()?
+                        .iter()
+                        .map(|(video, offset)| {
+                            let offset = offset
+                                .as_i64()
+                                .filter(|offset| offset.abs() <= MAX_SYNC_MS && *offset != 0)?;
+                            Some((video.clone(), offset))
+                        })
+                        .collect::<Option<BTreeMap<_, _>>>()?;
+                    Some((pull.parse().ok()?, videos))
+                })
+                .collect::<Option<_>>()?,
+        };
         Some(Self {
             encounter: body["encounter"].as_u64()?,
             difficulty: body["difficulty"].as_u64()?,
@@ -202,6 +225,7 @@ impl BossNotes {
             notes,
             can_edit: body["canEdit"].as_bool().unwrap_or(false),
             syncs,
+            stream_syncs,
         })
     }
 

@@ -128,7 +128,7 @@ impl Provider {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Video {
-    /// The point of view, e.g. "Team stream" or a raider's own stream.
+    /// The point of view, e.g. "Guild stream" or a raider's own stream.
     pub pov: String,
     pub provider: Provider,
     pub id: String,
@@ -500,7 +500,7 @@ impl Setup {
             region: "eu".into(),
             visible: true,
             povs: vec![Pov {
-                name: "Team stream".into(),
+                name: "Guild stream".into(),
                 ..Pov::default()
             }],
             ..SetupGuild::default()
@@ -764,6 +764,7 @@ pub fn save_notes(
         "revision": notes.revision,
         "notes": notes.notes.iter().map(|note| json!({ "atMs": note.at_ms, "text": note.text })).collect::<Vec<_>>(),
         "syncs": notes.syncs.iter().map(|(pull, offset)| (pull.to_string(), json!(offset))).collect::<serde_json::Map<_, _>>(),
+        "streamSyncs": notes.stream_syncs.iter().map(|(pull, videos)| (pull.to_string(), json!(videos))).collect::<serde_json::Map<_, _>>(),
     });
     let answer = streams::request(Method::PUT, &path, access, Some(body))?;
     serde_json::from_slice(&answer)
@@ -820,7 +821,7 @@ mod tests {
             "guild": "liquid", "raid": "the-venomous-abyss", "difficulty": 5,
             "bosses": [{ "encounter": 3492, "name": "Ula'tek", "pulls": [
                 { "id": 7, "startMs": 1_788_461_637_503_i64, "endMs": 1_788_462_240_503_i64, "kill": true, "deaths": 5,
-                  "percent": 0, "phase": "P3", "week": 1079, "videos": [{ "pov": "Team stream", "provider": "youtube", "id": "7GfnGVMNexI", "seconds": 8008 }] },
+                  "percent": 0, "phase": "P3", "week": 1079, "videos": [{ "pov": "Guild stream", "provider": "youtube", "id": "7GfnGVMNexI", "seconds": 8008 }] },
                 { "id": 6, "startMs": 1_788_460_943_743_i64, "endMs": 1_788_461_434_743_i64, "kill": false, "deaths": 23,
                   "percent": 25.73, "phase": "P3", "week": 1079, "videos": [] },
                 { "id": 9, "startMs": 1_789_000_000_000_i64, "endMs": 1_789_000_500_000_i64, "kill": true, "deaths": 1,
@@ -842,7 +843,7 @@ mod tests {
         assert_eq!(
             boss.pulls[1].videos,
             vec![Video {
-                pov: "Team stream".into(),
+                pov: "Guild stream".into(),
                 provider: Provider::Youtube,
                 id: "7GfnGVMNexI".into(),
                 seconds: 8008
@@ -898,7 +899,7 @@ mod tests {
             "setup": { "expansions": [11], "hiddenTiers": ["the-unbinding-of-kithix", "the-worldcore"],
                 "show": { "progress": true, "duration": true, "deaths": false, "time": true, "notes": true, "nights": true },
                 "guilds": [{ "id": "liquid", "name": "Liquid", "region": "us", "realm": "illidan", "guild": "Liquid", "visible": true,
-                    "povs": [{ "name": "Team stream", "twitch": "teamliquid", "youtube": "UCANKeVhjyPq-BihWPg_k9Hw" }] }] } });
+                    "povs": [{ "name": "Guild stream", "twitch": "teamliquid", "youtube": "UCANKeVhjyPq-BihWPg_k9Hw" }] }] } });
         let mut setup = parse_setup(&body).unwrap();
         assert!(!setup.show.deaths);
         assert_eq!(setup.problem(), None);
@@ -919,12 +920,12 @@ mod tests {
         guild.guild = "Echo".into();
         assert_eq!(
             setup.problem().as_deref(),
-            Some("Echo: Team stream needs a Twitch or YouTube channel.")
+            Some("Echo: Guild stream needs a Twitch or YouTube channel.")
         );
         setup.guilds.last_mut().unwrap().povs[0].youtube = "@TeamLiquidMMO".into();
         assert_eq!(
             setup.problem().as_deref(),
-            Some("Echo: Team stream's YouTube link isn't a channel Brick found yet.")
+            Some("Echo: Guild stream's YouTube link isn't a channel Brick found yet.")
         );
         setup.guilds.last_mut().unwrap().povs[0].youtube.clear();
         setup.guilds.last_mut().unwrap().povs[0].twitch = "Echo_Esports".into();
@@ -933,7 +934,7 @@ mod tests {
         assert_eq!(sent["setup"]["guilds"][1]["realm"], "tarren-mill");
         assert_eq!(
             sent["setup"]["guilds"][1]["povs"][0],
-            json!({ "name": "Team stream", "twitch": "echo_esports" })
+            json!({ "name": "Guild stream", "twitch": "echo_esports" })
         );
         assert_eq!(sent["setup"]["guilds"][1]["id"], "guild-2");
     }
@@ -941,7 +942,7 @@ mod tests {
     #[test]
     fn the_player_address_is_the_reserved_competitor_member() {
         let video = |provider, id: &str| Video {
-            pov: "Team stream".into(),
+            pov: "Guild stream".into(),
             provider,
             id: id.into(),
             seconds: 0,
