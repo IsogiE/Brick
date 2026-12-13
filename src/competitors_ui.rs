@@ -841,6 +841,10 @@ impl CompetitorsUi {
                     self.boss = None;
                 }
             }
+            ui.add_space(8.0);
+            divider(ui, 24.0);
+            ui.add_space(8.0);
+            self.draw_stream_picker(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if overview.can_edit
                     && crate::stream_widgets::tab(ui, "Setup", self.setup_open, 72.0).clicked()
@@ -855,6 +859,63 @@ impl CompetitorsUi {
                 ui.label(RichText::new("Pulls from").small().color(MUTED));
             });
         });
+    }
+
+    /// Every stream that has video in the loaded tier, in the order the
+    /// server lists them on each pull.
+    fn streams(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        let Some((_, pulls, _)) = self.pulls.as_ref() else {
+            return names;
+        };
+        for video in pulls
+            .bosses
+            .iter()
+            .flat_map(|boss| &boss.pulls)
+            .flat_map(|pull| &pull.videos)
+        {
+            if !names.contains(&video.pov) {
+                names.push(video.pov.clone());
+            }
+        }
+        names
+    }
+
+    fn draw_stream_picker(&mut self, ui: &mut egui::Ui) {
+        let streams = self.streams();
+        let current = self
+            .pov
+            .clone()
+            .filter(|pov| streams.contains(pov))
+            .or_else(|| streams.first().cloned());
+        let Some(current) = current else {
+            ui.add_enabled(
+                false,
+                egui::Button::new("No videos").min_size(egui::vec2(160.0, 0.0)),
+            );
+            return;
+        };
+        let mut picked = None;
+        dropdown(ui, "competitor-pov", RichText::new(&current), 160.0, |ui| {
+            for name in &streams {
+                if ui.selectable_label(*name == current, name).clicked() {
+                    picked = Some(name.clone());
+                }
+            }
+        });
+        let Some(pov) = picked.filter(|pov| *pov != current) else {
+            return;
+        };
+        // The new stream opens at the same moment of the fight.
+        let at = self.fight_ms().unwrap_or(0);
+        self.pov = Some(pov);
+        self.player_error = None;
+        if let Some((_, pull)) = self
+            .selected_pull()
+            .map(|(index, pull)| (index, pull.clone()))
+        {
+            self.seek_to(&pull, at, true);
+        }
     }
 
     fn draw_video(&mut self, ui: &mut egui::Ui, height: f32) {
@@ -940,30 +1001,6 @@ impl CompetitorsUi {
                             .clicked()
                         {
                             self.select(previous.unwrap_or(index), true);
-                        }
-                        if pull.videos.len() > 1 {
-                            let current = self
-                                .video_of(&pull)
-                                .map(|video| video.pov.clone())
-                                .unwrap_or_default();
-                            let mut picked = None;
-                            dropdown(ui, "competitor-pov", RichText::new(&current), 140.0, |ui| {
-                                for video in &pull.videos {
-                                    if ui
-                                        .selectable_label(video.pov == current, &video.pov)
-                                        .clicked()
-                                    {
-                                        picked = Some(video.pov.clone());
-                                    }
-                                }
-                            });
-                            if let Some(pov) = picked.filter(|pov| *pov != current) {
-                                // The new POV opens at the same moment of the fight.
-                                let at = self.fight_ms().unwrap_or(0);
-                                self.pov = Some(pov);
-                                self.player_error = None;
-                                self.seek_to(&pull, at, true);
-                            }
                         }
                     });
                 });
