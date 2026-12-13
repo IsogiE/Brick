@@ -103,6 +103,8 @@ pub struct CompetitorsUi {
     video_filter: VideoFilter,
     /// Only pulls that set a new best.
     bests_only: bool,
+    /// Where the pull's seek bar is being dragged, in fight time.
+    scrub_ms: Option<i64>,
     /// Raid nights folded in the list, by boss and the night's first pull.
     closed_nights: HashSet<(u64, usize)>,
     // Officers' setup panel: open while `setup_open`, edited in `setup`.
@@ -145,6 +147,7 @@ impl Default for CompetitorsUi {
             pov: None,
             video_filter: VideoFilter::All,
             bests_only: false,
+            scrub_ms: None,
             closed_nights: HashSet::new(),
             setup_open: false,
             setup: None,
@@ -195,6 +198,7 @@ fn divider(ui: &mut egui::Ui, height: f32) {
 }
 
 const CONTROL_ROW: f32 = 30.0;
+const SCRUB_ROW: f32 = 22.0;
 
 /// A row whose controls all share one height and sit centred on it.
 fn control_row<R>(ui: &mut egui::Ui, height: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -972,7 +976,7 @@ impl CompetitorsUi {
 
     fn draw_video(&mut self, ui: &mut egui::Ui, height: f32) {
         let width = ui.available_width();
-        let video_height = (width * 9.0 / 16.0).min(height - 230.0).max(200.0);
+        let video_height = (width * 9.0 / 16.0).min(height - 260.0).max(200.0);
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(width, video_height), egui::Sense::hover());
         ui.painter()
@@ -1011,6 +1015,10 @@ impl CompetitorsUi {
             .map(|(_, boss)| boss.name.clone())
             .unwrap_or_default();
         let show = self.show();
+        if !pull.videos.is_empty() {
+            ui.add_space(6.0);
+            self.draw_scrub(ui, &pull);
+        }
         ui.add_space(8.0);
         egui::Frame::new()
             .fill(Color32::from_rgb(29, 32, 38))
@@ -1089,6 +1097,84 @@ impl CompetitorsUi {
             });
         ui.add_space(8.0);
         self.draw_notes(ui, &pull);
+    }
+
+    /// A seek bar over this pull alone, from its start to its end, with the
+    /// boss's notes marked on it.
+    fn draw_scrub(&mut self, ui: &mut egui::Ui, pull: &Pull) {
+        let length_ms = (pull.end_ms - pull.start_ms).max(1000);
+        let playing = self.fight_ms();
+        if self
+            .player
+            .as_ref()
+            .is_some_and(|player| player.playback_state().playing)
+        {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+        let notes: Vec<i64> = self
+            .notes
+            .as_ref()
+            .map(|(_, notes, _)| notes.notes.iter().map(|note| note.at_ms).collect())
+            .unwrap_or_default();
+        let font = egui::FontId::proportional(12.5);
+        let mut seek = None;
+        control_row(ui, SCRUB_ROW, |ui| {
+            let shown = self.scrub_ms.or(playing).unwrap_or(0).clamp(0, length_ms);
+            ui.add_sized(
+                egui::vec2(44.0, SCRUB_ROW),
+                egui::Label::new(
+                    RichText::new(clock(shown / 1000))
+                        .font(font.clone())
+                        .color(TEXT),
+                ),
+            );
+            let width = (ui.available_width() - 52.0).max(40.0);
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(width, SCRUB_ROW), egui::Sense::click_and_drag());
+            let track = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 6.0));
+            let at = |ms: i64| track.left() + track.width() * (ms as f32 / length_ms as f32);
+            let painter = ui.painter_at(rect.expand(2.0));
+            painter.rect_filled(track, 3.0, BAR);
+            let done = egui::Rect::from_min_max(track.min, egui::pos2(at(shown), track.max.y));
+            painter.rect_filled(done, 3.0, ACCENT.gamma_multiply(0.7));
+            for note in notes.iter().filter(|note| **note <= length_ms) {
+                painter.vline(
+                    at(*note),
+                    egui::Rangef::new(track.top() - 5.0, track.bottom() + 5.0),
+                    egui::Stroke::new(2.0_f32, LATE),
+                );
+            }
+            painter.circle_filled(egui::pos2(at(shown), track.center().y), 6.0, TEXT);
+            let pointer = |pos: egui::Pos2| {
+                (((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) * length_ms as f32) as i64
+            };
+            if let Some(pos) = response.hover_pos() {
+                response.clone().on_hover_text(clock(pointer(pos) / 1000));
+            }
+            if response.dragged() {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    self.scrub_ms = Some(pointer(pos));
+                }
+            }
+            if response.drag_stopped() || response.clicked() {
+                seek = response
+                    .interact_pointer_pos()
+                    .map(pointer)
+                    .or(self.scrub_ms);
+                self.scrub_ms = None;
+            }
+            ui.add_sized(
+                egui::vec2(44.0, SCRUB_ROW),
+                egui::Label::new(
+                    RichText::new(clock(length_ms / 1000))
+                        .font(font)
+                        .color(MUTED),
+                ),
+            );
+        });
+        if let Some(ms) = seek {
+            self.seek_to(pull, ms, true);
+        }
     }
 
     fn draw_notes(&mut self, ui: &mut egui::Ui, pull: &Pull) {
