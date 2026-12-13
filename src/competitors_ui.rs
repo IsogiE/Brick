@@ -194,6 +194,13 @@ fn take<T>(work: &mut Option<Reply<T>>) -> Option<Result<T, streams::Error>> {
 }
 
 /// Height of a row of buttons, boxes and dropdowns.
+/// A thin upright line between groups of controls on one row.
+fn divider(ui: &mut egui::Ui, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, height), egui::Sense::hover());
+    let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+    ui.painter().vline(rect.center().x, rect.y_range(), stroke);
+}
+
 const CONTROL_ROW: f32 = 30.0;
 
 /// A row whose controls all share one height and sit centred on it.
@@ -818,6 +825,8 @@ impl CompetitorsUi {
                     self.boss = None;
                 }
             }
+            ui.add_space(8.0);
+            divider(ui, 24.0);
             ui.add_space(8.0);
             for guild in &overview.guilds {
                 if crate::stream_widgets::tab(
