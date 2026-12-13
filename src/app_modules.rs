@@ -12,6 +12,8 @@ mod avatars;
 mod boss_timeline;
 mod browser;
 mod cache_maintenance;
+mod competitors;
+mod competitors_ui;
 mod content_alignment;
 mod credential_store;
 mod defensives;
