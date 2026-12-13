@@ -131,6 +131,10 @@ pub struct CompetitorsUi {
     player: Option<StreamPlayer>,
     player_work: Option<Reply<(String, crate::guild::Access, Preferences)>>,
     player_error: Option<String>,
+    /// The video and moment the player page was asked for.
+    requested: Option<(String, f64)>,
+    /// The pull whose video was stopped at its end.
+    ended: Option<u64>,
     rect: Option<egui::Rect>,
 }
 
@@ -177,6 +181,8 @@ impl Default for CompetitorsUi {
             player: None,
             player_work: None,
             player_error: None,
+            ended: None,
+            requested: None,
             rect: None,
         }
     }
@@ -251,7 +257,11 @@ fn setup_lookups(setup: Option<&Setup>) -> Vec<competitors::Lookup> {
 fn found_label(ui: &mut egui::Ui, state: Option<&CheckState>, missing: &str) {
     match state {
         Some(CheckState::Done(Some(found))) => {
-            ui.label(RichText::new(format!("✓ {}", found.name)).color(KILL));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                tick(ui, KILL);
+                ui.label(RichText::new(&found.name).color(KILL));
+            });
         }
         Some(CheckState::Done(None)) => {
             ui.label(RichText::new(missing).color(ERROR));
@@ -307,31 +317,45 @@ fn labelled(ui: &mut egui::Ui, label: &str, width: f32, add: impl FnOnce(&mut eg
     );
 }
 
-/// An on/off pill.
+/// An on/off pill: filled when on, outlined when off.
 fn chip(ui: &mut egui::Ui, label: &str, on: bool) -> egui::Response {
     let text = if on {
-        RichText::new(format!("✓ {label}")).color(TEXT)
+        RichText::new(label)
+            .color(Color32::from_rgb(21, 23, 28))
+            .strong()
     } else {
         RichText::new(label).color(MUTED)
     };
     ui.add(
         egui::Button::new(text)
-            .fill(if on {
-                SELECTED
-            } else {
-                Color32::from_rgb(35, 39, 47)
-            })
+            .wrap_mode(egui::TextWrapMode::Extend)
+            .fill(if on { ACCENT } else { Color32::TRANSPARENT })
             .stroke(egui::Stroke::new(
                 1.0_f32,
                 if on {
                     ACCENT
                 } else {
-                    Color32::from_rgb(47, 52, 61)
+                    Color32::from_rgb(70, 76, 88)
                 },
             ))
             .corner_radius(15.0)
-            .min_size(egui::vec2(0.0, 28.0)),
+            .min_size(egui::vec2(0.0, 30.0)),
     )
+    .on_hover_text(if on {
+        "Shown. Click to hide."
+    } else {
+        "Hidden. Click to show."
+    })
+}
+
+/// A painted check mark, so it never depends on the font.
+fn tick(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+    let point = |x: f32, y: f32| rect.left_top() + egui::vec2(x * rect.width(), y * rect.height());
+    ui.painter().line(
+        vec![point(0.12, 0.55), point(0.4, 0.82), point(0.9, 0.2)],
+        egui::Stroke::new(2.0_f32, color),
+    );
 }
 
 /// A small on/off switch.
@@ -510,6 +534,7 @@ impl CompetitorsUi {
     pub fn stop(&mut self) {
         self.player = None;
         self.player_work = None;
+        self.requested = None;
         self.loaded = None;
         self.seek = None;
         self.rect = None;
@@ -965,8 +990,14 @@ impl CompetitorsUi {
             ctx.request_repaint_after(Duration::from_millis(50));
             return;
         }
+        let requested = self.requested.clone();
+        let current = target.video.key();
         if let Some(result) = take(&mut self.player_work) {
+            self.requested = None;
             match result {
+                // Picked another video while this one was on its way: skip it
+                // and ask for the one now picked.
+                Ok(_) if requested.as_ref().is_some_and(|(key, _)| *key != current) => {}
                 Ok((url, token, preferences)) => {
                     let reused = self.player.as_mut().is_some_and(|player| {
                         player.can_reuse_for_url(&url)
@@ -989,7 +1020,17 @@ impl CompetitorsUi {
                         }
                     }
                     self.loaded = self.player.as_ref().map(|_| target.video.key());
-                    self.seek = None;
+                    // Picked another moment of the same video while it loaded.
+                    let (seconds, autoplay) = (target.seconds, target.autoplay);
+                    self.seek = requested
+                        .filter(|(_, asked)| (asked - seconds).abs() > 0.5)
+                        .map(|_| {
+                            if autoplay {
+                                PlaybackCommand::Seek(seconds)
+                            } else {
+                                PlaybackCommand::SeekPaused(seconds)
+                            }
+                        });
                 }
                 Err(error) => {
                     self.player_error = Some(error.message);
@@ -1002,6 +1043,7 @@ impl CompetitorsUi {
         {
             let (video, seconds, autoplay) =
                 (target.video.clone(), target.seconds, target.autoplay);
+            self.requested = Some((current.clone(), seconds));
             self.player_work = Some(spawn(ctx, move |access| {
                 let url = competitors::player_url(access, &video, seconds, autoplay)?;
                 Ok((url, access.clone(), Preferences::load()))
@@ -1012,10 +1054,15 @@ impl CompetitorsUi {
                 self.player_error = Some(error);
             }
             player.set_visible(self.loaded.is_some());
-            if let Some(command) = self.seek.take() {
-                if let Err(error) = player.command(command) {
-                    self.player_error = Some(error);
+            // A new video takes its seek once it can play.
+            if player.playback_state().ready {
+                if let Some(command) = self.seek.take() {
+                    if let Err(error) = player.command(command) {
+                        self.player_error = Some(error);
+                    }
                 }
+            } else if self.seek.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(100));
             }
             player.update_overlays(ctx);
         }
@@ -1379,12 +1426,23 @@ impl CompetitorsUi {
     fn draw_scrub(&mut self, ui: &mut egui::Ui, pull: &Pull) {
         let length_ms = (pull.end_ms - pull.start_ms).max(1000);
         let playing = self.fight_ms();
-        if self
+        let running = self
             .player
             .as_ref()
-            .is_some_and(|player| player.playback_state().playing)
-        {
+            .is_some_and(|player| player.playback_state().playing);
+        if running {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+        // The video stops where the pull ends; pressing play again plays on.
+        match playing {
+            Some(at) if at >= length_ms => {
+                if running && self.ended != Some(pull.id) && self.scrub_ms.is_none() {
+                    self.ended = Some(pull.id);
+                    self.seek_to(pull, length_ms, false);
+                }
+            }
+            Some(_) if self.ended == Some(pull.id) => self.ended = None,
+            _ => {}
         }
         let notes: Vec<i64> = self
             .notes
@@ -1401,14 +1459,13 @@ impl CompetitorsUi {
         control_row(ui, SCRUB_ROW, |ui| {
             let now = self.scrub_ms.or(playing).unwrap_or(0).max(0);
             let shown = now.min(length_ms);
-            // Past the pull's end the stream plays on: the clock keeps counting,
-            // dimmed, and the knob rests at the end.
+            // The clock stops at the pull's end, with the knob.
             ui.add_sized(
                 egui::vec2(44.0, SCRUB_ROW),
                 egui::Label::new(
-                    RichText::new(clock(now / 1000))
+                    RichText::new(clock(shown / 1000))
                         .font(font.clone())
-                        .color(if now > length_ms { MUTED } else { TEXT }),
+                        .color(TEXT),
                 ),
             );
             let reserve = if officer { 52.0 + SYNC_WIDTH } else { 52.0 };
@@ -1764,6 +1821,8 @@ impl CompetitorsUi {
                         .id_salt("competitor-setup")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            // Room for the scroll bar, so card edges stay in view.
+                            ui.set_max_width(ui.available_width() - 14.0);
                             self.draw_setup_guild(ui, &mut asks);
                             ui.add_space(12.0);
                             self.draw_setup_shared(ui);
@@ -2029,7 +2088,7 @@ impl CompetitorsUi {
         ui.horizontal_top(|ui| {
             let half = (ui.available_width() - 14.0) / 2.0;
             if !setup.tiers.is_empty() {
-                ui.allocate_ui(egui::vec2(half, 0.0), |ui| {
+                ui.allocate_ui_with_layout(egui::vec2(half, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                     setup_card(ui, |ui| {
                         ui.label(RichText::new("Raids in the list").strong().color(TEXT));
                         ui.label(
@@ -2050,7 +2109,7 @@ impl CompetitorsUi {
                 });
                 ui.add_space(14.0);
             }
-            ui.allocate_ui(egui::vec2(half, 0.0), |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(half, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                 setup_card(ui, |ui| {
                     ui.label(RichText::new("What raiders see on each pull").strong().color(TEXT));
                     ui.horizontal_wrapped(|ui| {
