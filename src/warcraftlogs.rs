@@ -2473,7 +2473,10 @@ fn map_event_page(
 }
 /// Maps Brick Server's boss archive for one pull onto timeline events. An ability
 /// the log shows being started (`begincast`) is placed at its cast starts; one with
-/// only instant casts at its casts. Phase changes keep Warcraft Logs' phase names.
+/// only instant casts at its casts. Abilities are matched by name, because one
+/// ability is often logged under several spell IDs (a Mythic Sszorak pull logs
+/// Mutilate's cast start under one ID and its hit under another). Phase changes
+/// keep Warcraft Logs' phase names.
 fn map_boss_events(body: &Value, pull: &Pull) -> Result<Vec<RaidEvent>, String> {
     let rows = |name: &str| {
         body[name]
@@ -2508,16 +2511,25 @@ fn map_boss_events(body: &Value, pull: &Pull) -> Result<Vec<RaidEvent>, String> 
             .filter(|at| *at >= pull.start_ms && *at <= pull.end_ms)
     };
     let casts = rows("casts")?;
-    let started: BTreeSet<u64> = casts
+    let name = |ability_id: u64| {
+        abilities
+            .get(&ability_id)
+            .cloned()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("Spell {ability_id}"))
+    };
+    let started: BTreeSet<String> = casts
         .iter()
         .filter(|row| row["type"] == "begincast")
         .filter_map(|row| row["abilityGameID"].as_u64())
+        .map(name)
         .collect();
     let mut events: Vec<RaidEvent> = casts
         .iter()
         .filter_map(|row| {
             let ability_id = row["abilityGameID"].as_u64().filter(|id| *id > 0)?;
-            let wanted = if started.contains(&ability_id) {
+            let ability = name(ability_id);
+            let wanted = if started.contains(&ability) {
                 "begincast"
             } else {
                 "cast"
@@ -2525,6 +2537,7 @@ fn map_boss_events(body: &Value, pull: &Pull) -> Result<Vec<RaidEvent>, String> 
             if row["type"] != wanted {
                 return None;
             }
+            // Warcraft Logs' environment pseudo-actor is source -1, not a mob.
             let actor_id = row["sourceID"].as_u64()?;
             let (actor, class) = actors
                 .get(&actor_id)
@@ -2536,11 +2549,7 @@ fn map_boss_events(body: &Value, pull: &Pull) -> Result<Vec<RaidEvent>, String> 
                 observed_buff: false,
                 actor,
                 class,
-                ability: abilities
-                    .get(&ability_id)
-                    .cloned()
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or_else(|| format!("Spell {ability_id}")),
+                ability,
                 ability_id,
                 target: None,
                 target_actor_id: None,
@@ -3476,10 +3485,12 @@ mod tests {
         };
         let body = json!({
             "actors": [{"id":50,"name":"The Boss","subType":"Boss"},{"id":51,"name":"An Add","subType":"NPC"}],
-            "abilities": [{"gameID":4001,"name":"Big Slam"}],
+            "abilities": [{"gameID":4001,"name":"Big Slam"},{"gameID":4002,"name":"Big Slam"},{"gameID":4005,"name":"Gust"}],
             "casts": [
                 {"type":"begincast","timestamp":10_000,"sourceID":50,"abilityGameID":4001},
                 {"type":"cast","timestamp":12_000,"sourceID":50,"abilityGameID":4001},
+                {"type":"cast","timestamp":13_000,"sourceID":50,"abilityGameID":4002},
+                {"type":"cast","timestamp":14_000,"sourceID":-1,"abilityGameID":4005},
                 {"type":"cast","timestamp":20_000,"sourceID":51,"abilityGameID":4003},
                 {"type":"cast","timestamp":90_000,"sourceID":51,"abilityGameID":4003},
                 {"type":"cast","timestamp":21_000,"sourceID":99,"abilityGameID":4003}
@@ -3495,7 +3506,8 @@ mod tests {
         assert_eq!(
             summary,
             vec![
-                // Big Slam is logged with a cast start, so only its start is shown.
+                // Big Slam is logged with a cast start, so only its start is shown,
+                // also for its second spell ID; the environment (-1) is no caster.
                 (5_000, "The Boss", "Big Slam", None),
                 // An unnamed ability keeps its id; casts outside the pull or by
                 // an unlisted caster are left out.

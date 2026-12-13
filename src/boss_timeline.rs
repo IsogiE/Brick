@@ -19,13 +19,14 @@ pub const MAX_NOTES: usize = 50;
 pub const MAX_NOTE_TEXT: usize = 120;
 const MAX_NOTE_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// Which logged abilities each boss's row shows. Without a choice, the abilities
-/// cast by an enemy Warcraft Logs lists as a boss are shown and adds' are not.
+/// Which logged abilities each boss's row shows, by ability name (one ability is
+/// often logged under several spell IDs). Without a choice, the abilities cast by
+/// an enemy Warcraft Logs lists as a boss are shown and adds' are not.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BossPicks {
-    /// encounter -> ability -> shown
+    /// encounter -> ability name -> shown
     #[serde(default)]
-    choices: BTreeMap<u64, BTreeMap<u64, bool>>,
+    choices: BTreeMap<u64, BTreeMap<String, bool>>,
     /// The member turned the timeline's boss row off.
     #[serde(default)]
     pub hide_row: bool,
@@ -73,7 +74,7 @@ impl BossPicks {
         }
         self.choices
             .get(&encounter)
-            .and_then(|abilities| abilities.get(&event.ability_id))
+            .and_then(|abilities| abilities.get(&event.ability))
             .copied()
             .unwrap_or(event.class == "Boss")
     }
@@ -82,9 +83,9 @@ impl BossPicks {
         let default = event.class == "Boss";
         let abilities = self.choices.entry(encounter).or_default();
         if shown == default {
-            abilities.remove(&event.ability_id);
+            abilities.remove(&event.ability);
         } else if abilities.len() < MAX_ABILITIES {
-            abilities.insert(event.ability_id, shown);
+            abilities.insert(event.ability.clone(), shown);
         }
         if abilities.is_empty() {
             self.choices.remove(&encounter);
@@ -108,15 +109,15 @@ pub struct LoggedAbility {
     pub count: usize,
 }
 
-/// The pull's logged boss abilities, boss casters first, then by name.
+/// The pull's logged boss abilities, one entry per name, boss casters first.
 pub fn logged_abilities(events: &[RaidEvent]) -> Vec<LoggedAbility> {
-    let mut by_id: BTreeMap<u64, LoggedAbility> = BTreeMap::new();
+    let mut by_name: BTreeMap<&str, LoggedAbility> = BTreeMap::new();
     for event in events
         .iter()
         .filter(|event| event.kind == EventKind::Boss && event.phase.is_none())
     {
-        by_id
-            .entry(event.ability_id)
+        by_name
+            .entry(event.ability.as_str())
             .and_modify(|entry| {
                 entry.count += 1;
                 // An ability cast by a boss and an add counts as the boss's.
@@ -129,12 +130,11 @@ pub fn logged_abilities(events: &[RaidEvent]) -> Vec<LoggedAbility> {
                 count: 1,
             });
     }
-    let mut list: Vec<_> = by_id.into_values().collect();
+    let mut list: Vec<_> = by_name.into_values().collect();
     list.sort_by(|a, b| {
         (b.sample.class == "Boss")
             .cmp(&(a.sample.class == "Boss"))
             .then_with(|| a.sample.ability.cmp(&b.sample.ability))
-            .then_with(|| a.sample.ability_id.cmp(&b.sample.ability_id))
     });
     list
 }
@@ -279,8 +279,18 @@ mod tests {
         let mut phase = cast(0, "");
         phase.phase = Some(PhaseMark { id: 2, intermission: false });
         let list = logged_abilities(&[cast(20, "NPC"), cast(10, "Boss"), cast(20, "Boss"), cast(10, "Boss"), phase]);
-        let summary: Vec<_> = list.iter().map(|entry| (entry.sample.ability_id, entry.count, entry.sample.class.as_str())).collect();
-        assert_eq!(summary, vec![(10, 2, "Boss"), (20, 2, "Boss")]);
+        let summary: Vec<_> = list
+            .iter()
+            .map(|entry| (entry.sample.ability.as_str(), entry.count, entry.sample.class.as_str()))
+            .collect();
+        assert_eq!(summary, vec![("Ability 10", 2, "Boss"), ("Ability 20", 2, "Boss")]);
+        // Two spell IDs logged under one name are one entry, and one choice.
+        let mut second = cast(11, "Boss");
+        second.ability = "Ability 10".into();
+        assert_eq!(logged_abilities(&[cast(10, "Boss"), second.clone()]).len(), 1);
+        let mut picks = BossPicks::default();
+        picks.set(1, &cast(10, "Boss"), false);
+        assert!(!picks.shown(1, &second));
     }
 
     #[test]
