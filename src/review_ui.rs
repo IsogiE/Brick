@@ -5885,6 +5885,7 @@ mod tests {
                 text: "Pain point".into(),
             }],
             syncs: Default::default(),
+            stream_syncs: Default::default(),
             can_edit: false,
         };
         let deliver = |ui: &mut ReviewUi, notes: BossNotes| {
