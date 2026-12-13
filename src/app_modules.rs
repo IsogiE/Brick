@@ -9,6 +9,7 @@ mod atomic_file;
 mod attendance_ui;
 mod autostart;
 mod avatars;
+mod boss_timeline;
 mod browser;
 mod cache_maintenance;
 mod content_alignment;

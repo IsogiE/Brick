@@ -177,14 +177,23 @@ impl Pull {
 pub enum EventKind {
     Deaths,
     Defensives,
+    /// What the boss and its adds cast, and the pull's phase changes, from its log.
+    Boss,
 }
 impl EventKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Deaths => "Deaths",
             Self::Defensives => "Cooldowns",
+            Self::Boss => "Boss",
         }
     }
+}
+/// A phase change Warcraft Logs observed in the pull, with its listed phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhaseMark {
+    pub id: u64,
+    pub intermission: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RaidEvent {
@@ -199,6 +208,9 @@ pub struct RaidEvent {
     pub target_actor_id: Option<u64>,
     pub kind: EventKind,
     pub group: Option<DefensiveGroup>,
+    /// Set on a boss phase change; `ability` then holds the phase's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<PhaseMark>,
 }
 
 /// Whether the pulls shown for a broadcast come from a report its streamer
@@ -1627,6 +1639,9 @@ impl Client {
         if self.cooldowns.is_none() || self.cooldown_catalog_pending {
             self.load_cooldown_preferences(discord_token)?;
         }
+        if kind == EventKind::Boss {
+            return self.boss_events(discord_token, pull);
+        }
         let preferences = self.cooldown_preferences();
         let wanted = if kind == EventKind::Defensives {
             EventCoverage::requested(&preferences)
@@ -1637,6 +1652,7 @@ impl Client {
             match kind {
                 EventKind::Deaths => "deaths-v1",
                 EventKind::Defensives => "cooldowns-v1",
+                EventKind::Boss => "boss-v1",
             },
             pull,
         );
@@ -1753,6 +1769,54 @@ impl Client {
         );
         discord_token.check()?;
         check_cancelled(&self.cancel)?;
+        cache_events(&mut self.events, key, entry);
+        Ok(visible)
+    }
+
+    /// The pull's boss casts and phase changes, as Brick Server archived them from
+    /// the pull's own log. Fetched once per pull; nothing here is inferred.
+    fn boss_events(
+        &mut self,
+        discord_token: &crate::guild::Access,
+        pull: &Pull,
+    ) -> Result<Vec<RaidEvent>, String> {
+        let disk_key = data_cache::pull_key("boss-v1", pull);
+        let key = (pull.report.clone(), pull.id, EventKind::Boss);
+        let bounds = (pull.start_ms, pull.end_ms);
+        let cached = self
+            .events
+            .get(&key)
+            .filter(|entry| entry.bounds == bounds && entry.at.elapsed() < EVENT_TTL)
+            .cloned()
+            .or_else(|| {
+                self.cached_data::<SavedEvents>(discord_token, &disk_key)
+                    .and_then(|saved| saved.restore(pull, EventKind::Boss))
+            });
+        if let Some(entry) = cached {
+            let visible = (*entry.raw).clone();
+            cache_events(&mut self.events, key, entry);
+            return Ok(visible);
+        }
+        let body = self.live_boss(discord_token, pull)?;
+        check_cancelled(&self.cancel)?;
+        let raw = map_boss_events(&body, pull)?;
+        let entry = CachedEvents {
+            at: Instant::now(),
+            bounds,
+            coverage: EventCoverage::default(),
+            raw: Arc::new(raw),
+        };
+        discord_token.check()?;
+        check_cancelled(&self.cancel)?;
+        self.cache_data(
+            discord_token,
+            disk_key,
+            &SavedEvents {
+                coverage: EventCoverage::default(),
+                raw: (*entry.raw).clone(),
+            },
+        );
+        let visible = (*entry.raw).clone();
         cache_events(&mut self.events, key, entry);
         Ok(visible)
     }
@@ -2402,10 +2466,143 @@ fn map_event_page(
                 target_actor_id: event["targetID"].as_u64(),
                 kind,
                 group,
+                phase: None,
             })
         })
         .collect())
 }
+/// Maps Brick Server's boss archive for one pull onto timeline events. An ability
+/// the log shows being started (`begincast`) is placed at its cast starts; one with
+/// only instant casts at its casts. Abilities are matched by name, because one
+/// ability is often logged under several spell IDs (a Mythic Sszorak pull logs
+/// Mutilate's cast start under one ID and its hit under another). Phase changes
+/// keep Warcraft Logs' phase names.
+fn map_boss_events(body: &Value, pull: &Pull) -> Result<Vec<RaidEvent>, String> {
+    let rows = |name: &str| {
+        body[name]
+            .as_array()
+            .filter(|rows| rows.len() <= MAX_PULL_EVENTS)
+            .ok_or("Invalid boss events.")
+    };
+    let actors: HashMap<u64, (String, String)> = rows("actors")?
+        .iter()
+        .filter_map(|actor| {
+            Some((
+                actor["id"].as_u64()?,
+                (
+                    clean_label(actor["name"].as_str().unwrap_or("")),
+                    clean_label(actor["subType"].as_str().unwrap_or("")),
+                ),
+            ))
+        })
+        .collect();
+    let abilities: HashMap<u64, String> = rows("abilities")?
+        .iter()
+        .filter_map(|ability| {
+            Some((
+                ability["gameID"].as_u64()?,
+                clean_label(ability["name"].as_str()?),
+            ))
+        })
+        .collect();
+    let at = |row: &Value, field: &str| {
+        pull.report_start_ms
+            .checked_add(number_ms(&row[field])?)
+            .filter(|at| *at >= pull.start_ms && *at <= pull.end_ms)
+    };
+    let casts = rows("casts")?;
+    let name = |ability_id: u64| {
+        abilities
+            .get(&ability_id)
+            .cloned()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("Spell {ability_id}"))
+    };
+    let started: BTreeSet<String> = casts
+        .iter()
+        .filter(|row| row["type"] == "begincast")
+        .filter_map(|row| row["abilityGameID"].as_u64())
+        .map(name)
+        .collect();
+    let mut events: Vec<RaidEvent> = casts
+        .iter()
+        .filter_map(|row| {
+            let ability_id = row["abilityGameID"].as_u64().filter(|id| *id > 0)?;
+            let ability = name(ability_id);
+            let wanted = if started.contains(&ability) {
+                "begincast"
+            } else {
+                "cast"
+            };
+            if row["type"] != wanted {
+                return None;
+            }
+            // Warcraft Logs' environment pseudo-actor is source -1, not a mob.
+            let actor_id = row["sourceID"].as_u64()?;
+            let (actor, class) = actors
+                .get(&actor_id)
+                .cloned()
+                .filter(|(name, _)| !name.is_empty())?;
+            Some(RaidEvent {
+                at_ms: at(row, "timestamp")?,
+                actor_id,
+                observed_buff: false,
+                actor,
+                class,
+                ability,
+                ability_id,
+                target: None,
+                target_actor_id: None,
+                kind: EventKind::Boss,
+                group: None,
+                phase: None,
+            })
+        })
+        .collect();
+    let phases: HashMap<u64, (String, bool)> = rows("phases")?
+        .iter()
+        .filter_map(|phase| {
+            Some((
+                phase["id"].as_u64()?,
+                (
+                    clean_label(phase["name"].as_str().unwrap_or("")),
+                    phase["isIntermission"].as_bool().unwrap_or(false),
+                ),
+            ))
+        })
+        .collect();
+    for change in rows("transitions")? {
+        let (Some(id), Some(at_ms)) = (change["id"].as_u64(), at(change, "startTime")) else {
+            continue;
+        };
+        // The phase every pull opens in is the timeline's start, not a change.
+        if at_ms - pull.start_ms < 1000 {
+            continue;
+        }
+        let (name, intermission) = phases
+            .get(&id)
+            .cloned()
+            .filter(|(name, _)| !name.is_empty())
+            .unwrap_or_else(|| (format!("Phase {id}"), false));
+        events.push(RaidEvent {
+            at_ms,
+            actor_id: 0,
+            observed_buff: false,
+            actor: String::new(),
+            class: String::new(),
+            ability: name,
+            ability_id: 0,
+            target: None,
+            target_actor_id: None,
+            kind: EventKind::Boss,
+            group: None,
+            phase: Some(PhaseMark { id, intermission }),
+        });
+    }
+    events.sort_by_key(|event| event.at_ms);
+    Ok(events)
+}
+
 // Count both entries and events: aura-heavy pulls must not multiply the cache
 // into hundreds of thousands of independently allocated player/spell labels.
 fn cache_events(cache: &mut EventCache, key: (String, u64, EventKind), entry: CachedEvents) {
@@ -3269,6 +3466,85 @@ mod tests {
     }
 
     #[test]
+    fn boss_events_use_cast_starts_where_logged_and_keep_phase_names() {
+        let pull = Pull {
+            report: "abcdefghABCDEFGH".into(),
+            id: 1,
+            encounter: 3001,
+            difficulty: 5,
+            friendly_players: None,
+            report_start_ms: 1_000_000,
+            remaining: None,
+            name: "Boss".into(),
+            kill: false,
+            last_phase: None,
+            last_phase_is_intermission: false,
+            start_ms: 1_005_000,
+            end_ms: 1_065_000,
+            seconds: 60,
+        };
+        let body = json!({
+            "actors": [{"id":50,"name":"The Boss","subType":"Boss"},{"id":51,"name":"An Add","subType":"NPC"}],
+            "abilities": [{"gameID":4001,"name":"Big Slam"},{"gameID":4002,"name":"Big Slam"},{"gameID":4005,"name":"Gust"}],
+            "casts": [
+                {"type":"begincast","timestamp":10_000,"sourceID":50,"abilityGameID":4001},
+                {"type":"cast","timestamp":12_000,"sourceID":50,"abilityGameID":4001},
+                {"type":"cast","timestamp":13_000,"sourceID":50,"abilityGameID":4002},
+                {"type":"cast","timestamp":14_000,"sourceID":-1,"abilityGameID":4005},
+                {"type":"cast","timestamp":20_000,"sourceID":51,"abilityGameID":4003},
+                {"type":"cast","timestamp":90_000,"sourceID":51,"abilityGameID":4003},
+                {"type":"cast","timestamp":21_000,"sourceID":99,"abilityGameID":4003}
+            ],
+            "phases": [{"id":1,"name":"Stage One"},{"id":2,"name":"Intermission","isIntermission":true}],
+            "transitions": [{"id":1,"startTime":5_000},{"id":2,"startTime":30_000},{"id":3,"startTime":40_000}]
+        });
+        let events = map_boss_events(&body, &pull).unwrap();
+        let summary: Vec<_> = events
+            .iter()
+            .map(|event| {
+                (
+                    event.at_ms - pull.start_ms,
+                    event.actor.as_str(),
+                    event.ability.as_str(),
+                    event.phase,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                // Big Slam is logged with a cast start, so only its start is shown,
+                // also for its second spell ID; the environment (-1) is no caster.
+                (5_000, "The Boss", "Big Slam", None),
+                // An unnamed ability keeps its id; casts outside the pull or by
+                // an unlisted caster are left out.
+                (15_000, "An Add", "Spell 4003", None),
+                (
+                    25_000,
+                    "",
+                    "Intermission",
+                    Some(PhaseMark {
+                        id: 2,
+                        intermission: true
+                    })
+                ),
+                (
+                    35_000,
+                    "",
+                    "Phase 3",
+                    Some(PhaseMark {
+                        id: 3,
+                        intermission: false
+                    })
+                ),
+            ]
+        );
+        assert!(events.iter().all(|event| event.kind == EventKind::Boss));
+        assert_eq!(events[0].class, "Boss");
+        assert!(map_boss_events(&json!({}), &pull).is_err());
+    }
+
+    #[test]
     fn review_events_exclude_rotation_npcs_and_other_pulls_but_keep_external_context() {
         let pull = Pull {
             report: "abcdefghABCDEFGH".into(),
@@ -3526,6 +3802,7 @@ mod tests {
                 target_actor_id: None,
                 kind: EventKind::Defensives,
                 group: None,
+                phase: None,
             }],
         };
         let bytes = serde_json::to_vec(&saved).unwrap();
@@ -3800,6 +4077,7 @@ mod tests {
             target_actor_id: None,
             kind: EventKind::Defensives,
             group: Some(DefensiveGroup::Healing),
+            phase: None,
         };
         let entry = |at, raw| CachedEvents {
             at,

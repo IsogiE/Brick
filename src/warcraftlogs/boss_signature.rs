@@ -991,6 +991,7 @@ mod tests {
                     target_actor_id: None,
                     kind: super::super::EventKind::Deaths,
                     group: None,
+                    phase: None,
                 }],
             },
         );
