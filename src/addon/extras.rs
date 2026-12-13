@@ -22,8 +22,8 @@ use url::Url;
 
 use super::{
     addon_toc_matches_version, addons_dir_for_client, download_verified, ensure_sync_allowed,
-    fetch_signed_manifest, http_client, install_owned_folders, is_sha256_hex, record_log,
-    sha256_hex, validate_zip_path, Flavor, LogLevel, Settings, WowClient,
+    fetch_signed_manifest, http_client, install_owned_folders_with, is_sha256_hex, record_log,
+    recorded_version, sha256_hex, validate_zip_path, Flavor, LogLevel, Settings, WowClient,
 };
 
 const FEED_URL: &str =
@@ -59,15 +59,17 @@ const GUILD_STATUS_MAX_BYTES: u64 = 64 * 1024;
 pub enum Group {
     Troubleshooting,
     BossMods,
+    Media,
 }
 
 impl Group {
-    pub const ALL: [Group; 2] = [Group::Troubleshooting, Group::BossMods];
+    pub const ALL: [Group; 3] = [Group::Troubleshooting, Group::BossMods, Group::Media];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Troubleshooting => "Troubleshooting",
             Self::BossMods => "Boss mods",
+            Self::Media => "Media",
         }
     }
 }
@@ -88,6 +90,11 @@ pub struct ExtraAddon {
     default_enabled: bool,
     /// A retired catalog id whose saved choice carries over to this addon.
     replaces: Option<&'static str>,
+    /// False for an addon whose TOC has no `## Version` line. Brick then
+    /// knows its installed release only from its own install record, so a
+    /// copy from another addon manager is replaced once with the same
+    /// release and left alone after that.
+    toc_version: bool,
 }
 
 pub const CATALOG: &[ExtraAddon] = &[
@@ -105,6 +112,7 @@ pub const CATALOG: &[ExtraAddon] = &[
         requires: &[],
         default_enabled: true,
         replaces: None,
+        toc_version: true,
     },
     ExtraAddon {
         id: "bugsack",
@@ -120,6 +128,7 @@ pub const CATALOG: &[ExtraAddon] = &[
         requires: &["buggrabber"],
         default_enabled: true,
         replaces: None,
+        toc_version: true,
     },
     ExtraAddon {
         id: "addon-profiler",
@@ -135,6 +144,7 @@ pub const CATALOG: &[ExtraAddon] = &[
         requires: &[],
         default_enabled: true,
         replaces: None,
+        toc_version: true,
     },
     // Off by default: raiders who use another boss mod should not get a
     // second one.
@@ -152,6 +162,25 @@ pub const CATALOG: &[ExtraAddon] = &[
         requires: &[],
         default_enabled: false,
         replaces: Some("bigwigs"),
+        toc_version: true,
+    },
+    // Sounds, fonts and textures that used to ship with WeakAuras. Forge's
+    // debuff sounds can use its sounds, so every raider should have it.
+    ExtraAddon {
+        id: "weakauras-sharedmedia",
+        group: Group::Media,
+        name: "WeakAuras SharedMedia",
+        author: "The WeakAuras Team",
+        project_url: "https://www.curseforge.com/wow/addons/weakauras-sharedmedia",
+        folder: "WeakAuras_SharedMedia",
+        folder_prefix: None,
+        source: Source::GitHubRelease {
+            repo: "WeakAuras/WeakAuras_SharedMedia",
+        },
+        requires: &[],
+        default_enabled: true,
+        replaces: None,
+        toc_version: false,
     },
 ];
 
@@ -355,7 +384,7 @@ fn sync_addon(
 ) -> Result<usize, String> {
     let targets: Vec<_> = clients
         .iter()
-        .filter(|client| needs_install(client, entry))
+        .filter(|client| needs_install(client, addon, entry))
         .collect();
     if targets.is_empty() {
         return Ok(0);
@@ -379,12 +408,13 @@ fn sync_addon(
     let mut errors = Vec::new();
     for client in targets {
         ensure_sync_allowed()?;
-        match install_owned_folders(
+        match install_owned_folders_with(
             addon.id,
             &addons_dir_for_client(client),
             &entry.version,
             &entry.artifact.folders,
             &package,
+            addon.toc_version,
         ) {
             Ok(()) => installed += 1,
             Err(error) => errors.push(format!("{} on {}: {error}", addon.name, client.path)),
@@ -451,7 +481,7 @@ fn remove_dropped_folders(
 
 /// A copy from another addon manager at the same version is left alone, so
 /// Brick and that manager never take turns replacing each other's files.
-fn needs_install(client: &WowClient, entry: &ManifestAddon) -> bool {
+fn needs_install(client: &WowClient, addon: &ExtraAddon, entry: &ManifestAddon) -> bool {
     let artifact = &entry.artifact;
     let supported = artifact.flavors.is_empty()
         || artifact.flavors.contains(&client.flavor)
@@ -459,10 +489,22 @@ fn needs_install(client: &WowClient, entry: &ManifestAddon) -> bool {
             .additional_flavors
             .iter()
             .any(|flavor| flavor == client.flavor.as_str());
-    supported
-        && !entry.artifact.folders.iter().all(|folder| {
-            addon_toc_matches_version(&addons_dir_for_client(client), folder, &entry.version)
-        })
+    let addons_dir = addons_dir_for_client(client);
+    let current = if addon.toc_version {
+        entry
+            .artifact
+            .folders
+            .iter()
+            .all(|folder| addon_toc_matches_version(&addons_dir, folder, &entry.version))
+    } else {
+        recorded_version(&addons_dir, addon.id).as_deref() == Some(entry.version.as_str())
+            && entry
+                .artifact
+                .folders
+                .iter()
+                .all(|folder| addons_dir.join(folder).is_dir())
+    };
+    supported && !current
 }
 
 fn validate_entry(addon: &ExtraAddon, entry: &ManifestAddon) -> Result<(), String> {
@@ -765,7 +807,13 @@ pub fn installed_versions(clients: &[WowClient]) -> HashMap<String, String> {
     let mut versions = HashMap::new();
     for addon in CATALOG {
         for client in clients {
-            if let Some(version) = installed_version(&addons_dir_for_client(client), addon.folder) {
+            let addons_dir = addons_dir_for_client(client);
+            let version = if addon.toc_version {
+                installed_version(&addons_dir, addon.folder)
+            } else {
+                recorded_version(&addons_dir, addon.id)
+            };
+            if let Some(version) = version {
                 versions.insert(addon.id.to_string(), version);
                 break;
             }
@@ -791,7 +839,7 @@ fn installed_version(addons_dir: &std::path::Path, folder: &str) -> Option<Strin
 
 #[cfg(test)]
 mod tests {
-    use super::super::install_folders;
+    use super::super::{install_folders, install_owned_folders};
     use super::*;
     use std::{fs, io::Write, path::PathBuf};
     use zip::{write::SimpleFileOptions, ZipWriter};
@@ -966,6 +1014,7 @@ mod tests {
             assert!(CATALOG.iter().any(|addon| addon.group == group));
         }
         assert_eq!(find("advancewigs").unwrap().group, Group::BossMods);
+        assert_eq!(find("weakauras-sharedmedia").unwrap().group, Group::Media);
         assert!(find("bigwigs").is_none());
         for id in ["buggrabber", "bugsack", "addon-profiler"] {
             assert_eq!(find(id).unwrap().group, Group::Troubleshooting);
@@ -1112,28 +1161,28 @@ mod tests {
         let addons = addons_dir_for_client(&client);
         let entry = entry(BUGSACK_URL, &["BugSack"]);
 
-        assert!(needs_install(&client, &entry));
+        assert!(needs_install(&client, bugsack(), &entry));
         write_toc(&addons, "BugSack", "v12.1.8");
-        assert!(needs_install(&client, &entry));
+        assert!(needs_install(&client, bugsack(), &entry));
         assert_eq!(
             installed_versions(std::slice::from_ref(&client)).get("bugsack"),
             Some(&"v12.1.8".to_string())
         );
         write_toc(&addons, "BugSack", "v12.1.9");
-        assert!(!needs_install(&client, &entry));
+        assert!(!needs_install(&client, bugsack(), &entry));
 
         let mut classic_only = entry;
         classic_only.artifact.flavors = vec![Flavor::ClassicEra];
         write_toc(&addons, "BugSack", "v12.1.8");
-        assert!(!needs_install(&client, &classic_only));
+        assert!(!needs_install(&client, bugsack(), &classic_only));
 
         let mut forever = client.clone();
         forever.flavor = Flavor::Forever;
         let mut entry = classic_only;
         entry.artifact.flavors = vec![Flavor::Retail, Flavor::Classic];
-        assert!(!needs_install(&forever, &entry));
+        assert!(!needs_install(&forever, bugsack(), &entry));
         entry.artifact.additional_flavors = vec!["forever".into()];
-        assert!(needs_install(&forever, &entry));
+        assert!(needs_install(&forever, bugsack(), &entry));
     }
 
     #[test]
@@ -1209,6 +1258,70 @@ mod tests {
                 .unwrap();
         }
         writer.finish().unwrap().into_inner()
+    }
+
+    // WeakAuras SharedMedia's TOC has no `## Version` line: Brick installs it
+    // anyway and knows the release from its own record.
+    #[test]
+    fn an_addon_without_a_toc_version_is_tracked_by_brick_s_record() {
+        let root = std::env::temp_dir().join(format!("brick-extras-{}", uuid::Uuid::new_v4()));
+        let _cleanup = super::super::StagingCleanup(&root);
+        let client = client(&root.join("_retail_"));
+        let addons = addons_dir_for_client(&client);
+        let media = find("weakauras-sharedmedia").unwrap();
+        assert!(!media.toc_version);
+        let folder = "WeakAuras_SharedMedia";
+        let url = concat!(
+            "https://github.com/WeakAuras/WeakAuras_SharedMedia/releases/download/",
+            "1.0.3/WeakAuras_SharedMedia-1.0.3.zip"
+        );
+        let mut entry = entry(url, &[folder]);
+        entry.version = "1.0.3".into();
+        assert!(validate_entry(media, &entry).is_ok());
+
+        let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                format!("{folder}/{folder}.toc"),
+                SimpleFileOptions::default(),
+            )
+            .unwrap();
+        writer
+            .write_all(b"## Interface: 120105\n## Title: WeakAuras SharedMedia\n")
+            .unwrap();
+        let zip = writer.finish().unwrap().into_inner();
+
+        // a copy from another manager has no record, so Brick installs once
+        fs::create_dir_all(addons.join(folder)).unwrap();
+        assert!(needs_install(&client, media, &entry));
+        assert_eq!(
+            installed_versions(std::slice::from_ref(&client)).get(media.id),
+            None
+        );
+        // a TOC-checked addon would refuse this package
+        assert!(install_folders(&addons, "1.0.3", &[folder.to_string()], &zip).is_err());
+        install_owned_folders_with(
+            media.id,
+            &addons,
+            "1.0.3",
+            &[folder.to_string()],
+            &zip,
+            false,
+        )
+        .unwrap();
+        assert!(addons.join(folder).join(format!("{folder}.toc")).is_file());
+        assert!(!needs_install(&client, media, &entry));
+        assert_eq!(
+            installed_versions(std::slice::from_ref(&client)).get(media.id),
+            Some(&"1.0.3".to_string())
+        );
+
+        // a new release, or the folder deleted by hand, installs again
+        entry.version = "1.0.4".into();
+        assert!(needs_install(&client, media, &entry));
+        entry.version = "1.0.3".into();
+        fs::remove_dir_all(addons.join(folder)).unwrap();
+        assert!(needs_install(&client, media, &entry));
     }
 
     // Any addon: a folder Brick installed for it and the next release no longer
