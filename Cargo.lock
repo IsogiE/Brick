@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "brick"
-version = "0.8.21"
+version = "0.8.22"
 dependencies = [
  "auto-launch",
  "base64 0.23.1",
