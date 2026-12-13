@@ -317,35 +317,59 @@ fn labelled(ui: &mut egui::Ui, label: &str, width: f32, add: impl FnOnce(&mut eg
     );
 }
 
-/// An on/off pill: filled when on, outlined when off.
+/// An on/off pill: ticked and outlined in the accent when on, grey when off.
 fn chip(ui: &mut egui::Ui, label: &str, on: bool) -> egui::Response {
-    let text = if on {
-        RichText::new(label)
-            .color(Color32::from_rgb(21, 23, 28))
-            .strong()
-    } else {
-        RichText::new(label).color(MUTED)
-    };
-    ui.add(
-        egui::Button::new(text)
-            .wrap_mode(egui::TextWrapMode::Extend)
-            .fill(if on { ACCENT } else { Color32::TRANSPARENT })
-            .stroke(egui::Stroke::new(
-                1.0_f32,
-                if on {
-                    ACCENT
-                } else {
-                    Color32::from_rgb(70, 76, 88)
-                },
-            ))
-            .corner_radius(15.0)
-            .min_size(egui::vec2(0.0, 30.0)),
-    )
-    .on_hover_text(if on {
-        "Shown. Click to hide."
-    } else {
-        "Hidden. Click to show."
-    })
+    let font = egui::FontId::proportional(14.0);
+    let color = if on { TEXT } else { MUTED };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
+    let tick_width = if on { 20.0 } else { 0.0 };
+    let size = egui::vec2(galley.size().x + tick_width + 32.0, 32.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        16.0,
+        if on {
+            SELECTED
+        } else {
+            Color32::from_rgb(35, 39, 47)
+        },
+        egui::Stroke::new(
+            1.0_f32,
+            if on {
+                ACCENT
+            } else if hovered {
+                Color32::from_rgb(90, 96, 110)
+            } else {
+                Color32::from_rgb(47, 52, 61)
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let mut x = rect.left() + 16.0;
+    if on {
+        let mark =
+            egui::Rect::from_min_size(egui::pos2(x, rect.center().y - 6.0), egui::vec2(12.0, 12.0));
+        let point = |px: f32, py: f32| mark.left_top() + egui::vec2(px * 12.0, py * 12.0);
+        painter.line(
+            vec![point(0.1, 0.55), point(0.4, 0.85), point(0.95, 0.15)],
+            egui::Stroke::new(2.0_f32, TEXT),
+        );
+        x += tick_width;
+    }
+    painter.galley(
+        egui::pos2(x, rect.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if on {
+            "Shown. Click to hide."
+        } else {
+            "Hidden. Click to show."
+        })
 }
 
 /// A painted check mark, so it never depends on the font.
