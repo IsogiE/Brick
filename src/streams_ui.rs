@@ -179,9 +179,10 @@ impl StreamsUi {
 
     pub fn fullscreen(&self) -> bool {
         (self.competitors_open && self.competitors.fullscreen())
-            || self.player
-            .as_ref()
-            .is_some_and(StreamPlayer::is_fullscreen)
+            || self
+                .player
+                .as_ref()
+                .is_some_and(StreamPlayer::is_fullscreen)
             || self
                 .comparison
                 .as_ref()
@@ -195,7 +196,10 @@ impl StreamsUi {
         if self.competitors_open {
             ui.horizontal(|ui| {
                 exit |= ui
-                    .add_sized(egui::vec2(128.0, 32.0), egui::Button::new("Exit fullscreen"))
+                    .add_sized(
+                        egui::vec2(128.0, 32.0),
+                        egui::Button::new("Exit fullscreen"),
+                    )
                     .clicked();
             });
             let rect = ui.available_rect_before_wrap();

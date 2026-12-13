@@ -113,9 +113,14 @@ impl Provider {
 
     fn valid_id(self, id: &str) -> bool {
         match self {
-            Self::Twitch => !id.is_empty() && id.len() <= 30 && id.bytes().all(|b| b.is_ascii_digit()),
+            Self::Twitch => {
+                !id.is_empty() && id.len() <= 30 && id.bytes().all(|b| b.is_ascii_digit())
+            }
             Self::Youtube => {
-                id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                id.len() == 11
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             }
         }
     }
@@ -434,9 +439,18 @@ impl Setup {
     pub fn problem(&self) -> Option<String> {
         let mut ids = std::collections::HashSet::new();
         for guild in &self.guilds {
-            let name = if guild.name.trim().is_empty() { "A guild" } else { guild.name.as_str() };
-            if guild.name.trim().is_empty() || guild.guild.trim().is_empty() || guild.realm.trim().is_empty() {
-                return Some(format!("{name} needs a name, realm and Raider.IO guild name."));
+            let name = if guild.name.trim().is_empty() {
+                "A guild"
+            } else {
+                guild.name.as_str()
+            };
+            if guild.name.trim().is_empty()
+                || guild.guild.trim().is_empty()
+                || guild.realm.trim().is_empty()
+            {
+                return Some(format!(
+                    "{name} needs a name, realm and Raider.IO guild name."
+                ));
             }
             if !ids.insert(guild.id.clone()) {
                 return Some(format!("{name} is listed twice."));
@@ -449,10 +463,16 @@ impl Setup {
                 let twitch = pov.twitch.trim();
                 let youtube = pov.youtube.trim();
                 if twitch.is_empty() && youtube.is_empty() {
-                    return Some(format!("{name}: {} needs a Twitch or YouTube channel.", pov.name.trim()));
+                    return Some(format!(
+                        "{name}: {} needs a Twitch or YouTube channel.",
+                        pov.name.trim()
+                    ));
                 }
                 if !twitch.is_empty() && !twitch_login(twitch) {
-                    return Some(format!("{name}: {} has an invalid Twitch name.", pov.name.trim()));
+                    return Some(format!(
+                        "{name}: {} has an invalid Twitch name.",
+                        pov.name.trim()
+                    ));
                 }
                 if !youtube.is_empty() && !youtube_channel(youtube) {
                     return Some(format!(
@@ -520,7 +540,8 @@ impl Setup {
                 })
             })
             .collect();
-        let mut setup = json!({ "hiddenTiers": hidden, "show": self.show.to_json(), "guilds": guilds });
+        let mut setup =
+            json!({ "hiddenTiers": hidden, "show": self.show.to_json(), "guilds": guilds });
         if !self.expansions.is_null() {
             setup["expansions"] = self.expansions.clone();
         }
@@ -559,7 +580,12 @@ pub fn fetch_setup(access: &crate::guild::Access) -> Result<Setup, Error> {
 }
 
 pub fn save_setup(access: &crate::guild::Access, setup: &Setup) -> Result<Setup, Error> {
-    let answer = streams::request(Method::PUT, "/v1/competitors/setup", access, Some(setup.to_json()))?;
+    let answer = streams::request(
+        Method::PUT,
+        "/v1/competitors/setup",
+        access,
+        Some(setup.to_json()),
+    )?;
     serde_json::from_slice(&answer)
         .ok()
         .and_then(|body| parse_setup(&body))
@@ -668,11 +694,17 @@ fn player_address(video: &Video, seconds: f64, autoplay: bool) -> Option<(String
     if !video.provider.valid_id(&video.id) {
         return None;
     }
-    let path = format!("/v1/streams/player/{PLAYER_MEMBER}/{}", video.provider.name());
+    let path = format!(
+        "/v1/streams/player/{PLAYER_MEMBER}/{}",
+        video.provider.name()
+    );
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     query
         .append_pair("recording", &video.id)
-        .append_pair("at", &format!("{:.3}", seconds.clamp(0.0, 7.0 * 86_400.0 - 1.0)))
+        .append_pair(
+            "at",
+            &format!("{:.3}", seconds.clamp(0.0, 7.0 * 86_400.0 - 1.0)),
+        )
         .append_pair("broadcast", &video.id);
     if !autoplay {
         query.append_pair("paused", "1");
@@ -752,8 +784,14 @@ mod tests {
         assert!(parse_pulls(&bad).is_none());
         let overview = json!({ "guilds": [{ "id": "liquid", "name": "Liquid" }],
             "tiers": [{ "slug": "the-venomous-abyss", "name": "The Venomous Abyss" }] });
-        assert_eq!(parse_overview(&overview).unwrap().tiers[0].name, "The Venomous Abyss");
-        assert!(parse_overview(&json!({ "guilds": [{ "id": "a\u{7}", "name": "x" }], "tiers": [] })).is_none());
+        assert_eq!(
+            parse_overview(&overview).unwrap().tiers[0].name,
+            "The Venomous Abyss"
+        );
+        assert!(parse_overview(
+            &json!({ "guilds": [{ "id": "a\u{7}", "name": "x" }], "tiers": [] })
+        )
+        .is_none());
     }
 
     #[test]
@@ -768,22 +806,39 @@ mod tests {
         let mut setup = parse_setup(&body).unwrap();
         assert!(!setup.show.deaths);
         assert_eq!(setup.problem(), None);
-        assert_eq!(setup.to_json(), body.as_object().map(|body| json!({ "revision": body["revision"], "setup": body["setup"] })).unwrap());
+        assert_eq!(
+            setup.to_json(),
+            body.as_object()
+                .map(|body| json!({ "revision": body["revision"], "setup": body["setup"] }))
+                .unwrap()
+        );
         setup.add_guild();
-        assert_eq!(setup.problem().as_deref(), Some("A guild needs a name, realm and Raider.IO guild name."));
+        assert_eq!(
+            setup.problem().as_deref(),
+            Some("A guild needs a name, realm and Raider.IO guild name.")
+        );
         let guild = setup.guilds.last_mut().unwrap();
         guild.name = "Echo".into();
         guild.realm = "Tarren Mill".into();
         guild.guild = "Echo".into();
-        assert_eq!(setup.problem().as_deref(), Some("Echo: Team stream needs a Twitch or YouTube channel."));
+        assert_eq!(
+            setup.problem().as_deref(),
+            Some("Echo: Team stream needs a Twitch or YouTube channel.")
+        );
         setup.guilds.last_mut().unwrap().povs[0].youtube = "@TeamLiquidMMO".into();
-        assert_eq!(setup.problem().as_deref(), Some("Echo: Team stream needs the YouTube channel id that starts with UC."));
+        assert_eq!(
+            setup.problem().as_deref(),
+            Some("Echo: Team stream needs the YouTube channel id that starts with UC.")
+        );
         setup.guilds.last_mut().unwrap().povs[0].youtube.clear();
         setup.guilds.last_mut().unwrap().povs[0].twitch = "Echo_Esports".into();
         assert_eq!(setup.problem(), None);
         let sent = setup.to_json();
         assert_eq!(sent["setup"]["guilds"][1]["realm"], "tarren-mill");
-        assert_eq!(sent["setup"]["guilds"][1]["povs"][0], json!({ "name": "Team stream", "twitch": "echo_esports" }));
+        assert_eq!(
+            sent["setup"]["guilds"][1]["povs"][0],
+            json!({ "name": "Team stream", "twitch": "echo_esports" })
+        );
         assert_eq!(sent["setup"]["guilds"][1]["id"], "guild-2");
     }
 
@@ -803,7 +858,8 @@ mod tests {
             ))
         );
         assert_eq!(
-            player_address(&video(Provider::Twitch, "2617000001"), 61.5, true).map(|(path, _)| path),
+            player_address(&video(Provider::Twitch, "2617000001"), 61.5, true)
+                .map(|(path, _)| path),
             Some("/v1/streams/player/0/twitch".into())
         );
         assert!(player_address(&video(Provider::Twitch, "7GfnGVMNexI"), 1.0, true).is_none());

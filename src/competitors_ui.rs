@@ -191,9 +191,10 @@ fn nights(pulls: &[Pull]) -> Vec<(String, usize)> {
     for (index, pull) in pulls.iter().enumerate() {
         let new = index == 0 || pull.start_ms - pulls[index - 1].end_ms > NIGHT_GAP_MS;
         if new {
-            let label = crate::stream_time::pull_start_time(pull.start_ms).map_or_else(String::new, |(at, _)| {
-                format!("{} {:02}:{:02}", day(pull.start_ms), at.hour(), at.minute())
-            });
+            let label = crate::stream_time::pull_start_time(pull.start_ms)
+                .map_or_else(String::new, |(at, _)| {
+                    format!("{} {:02}:{:02}", day(pull.start_ms), at.hour(), at.minute())
+                });
             nights.push((label, index));
         }
     }
@@ -220,7 +221,9 @@ impl CompetitorsUi {
     }
 
     pub fn fullscreen(&self) -> bool {
-        self.player.as_ref().is_some_and(StreamPlayer::is_fullscreen)
+        self.player
+            .as_ref()
+            .is_some_and(StreamPlayer::is_fullscreen)
     }
 
     pub fn draw_fullscreen(&mut self, rect: egui::Rect, exit: bool) {
@@ -258,7 +261,10 @@ impl CompetitorsUi {
     }
 
     fn show(&self) -> Show {
-        self.overview.as_ref().map(|overview| overview.show).unwrap_or_default()
+        self.overview
+            .as_ref()
+            .map(|overview| overview.show)
+            .unwrap_or_default()
     }
 
     /// The pull's broadcast from the picked POV, else its first one.
@@ -286,11 +292,19 @@ impl CompetitorsUi {
             match result {
                 Ok(overview) => {
                     // Officers may have hidden the open tier or guild.
-                    if !overview.tiers.iter().any(|tier| Some(&tier.slug) == self.tier.as_ref()) {
+                    if !overview
+                        .tiers
+                        .iter()
+                        .any(|tier| Some(&tier.slug) == self.tier.as_ref())
+                    {
                         self.tier = overview.tiers.first().map(|tier| tier.slug.clone());
                         self.boss = None;
                     }
-                    if !overview.guilds.iter().any(|guild| Some(&guild.id) == self.guild.as_ref()) {
+                    if !overview
+                        .guilds
+                        .iter()
+                        .any(|guild| Some(&guild.id) == self.guild.as_ref())
+                    {
                         self.guild = overview.guilds.first().map(|guild| guild.id.clone());
                         self.boss = None;
                     }
@@ -340,7 +354,11 @@ impl CompetitorsUi {
                 }
             }
         }
-        if self.setup_open && self.setup.is_none() && self.setup_work.is_none() && self.setup_error.is_none() {
+        if self.setup_open
+            && self.setup.is_none()
+            && self.setup_work.is_none()
+            && self.setup_error.is_none()
+        {
             self.setup_work = Some((spawn(ctx, competitors::fetch_setup), false));
         }
 
@@ -374,7 +392,8 @@ impl CompetitorsUi {
                 .is_some_and(|(retry, at)| *retry == key && *at > now);
             let busy = self.pulls_work.as_ref().is_some_and(|(k, _)| *k == key);
             if stale && !waiting && !busy {
-                let (guild, raid, difficulty) = (key.guild.clone(), key.raid.clone(), key.difficulty);
+                let (guild, raid, difficulty) =
+                    (key.guild.clone(), key.raid.clone(), key.difficulty);
                 self.pulls_work = Some((
                     key,
                     spawn(ctx, move |access| {
@@ -468,7 +487,13 @@ impl CompetitorsUi {
                     .bosses
                     .iter()
                     .find(|boss| !boss.pulls.is_empty() && boss.killed().is_none())
-                    .or_else(|| pulls.bosses.iter().rev().find(|boss| !boss.pulls.is_empty()))
+                    .or_else(|| {
+                        pulls
+                            .bosses
+                            .iter()
+                            .rev()
+                            .find(|boss| !boss.pulls.is_empty())
+                    })
                     .map(|boss| boss.encounter)
             });
         let fresh = self.boss != boss;
@@ -480,9 +505,11 @@ impl CompetitorsUi {
     }
 
     fn open_boss_default(&mut self) {
-        let index = self
-            .selection()
-            .and_then(|(_, boss)| boss.killed().map(|_| boss.pulls.len() - 1).or_else(|| boss.pulls.len().checked_sub(1)));
+        let index = self.selection().and_then(|(_, boss)| {
+            boss.killed()
+                .map(|_| boss.pulls.len() - 1)
+                .or_else(|| boss.pulls.len().checked_sub(1))
+        });
         match index {
             Some(index) => self.select(index, false),
             None => {
@@ -566,7 +593,8 @@ impl CompetitorsUi {
             match result {
                 Ok((url, token, preferences)) => {
                     let reused = self.player.as_mut().is_some_and(|player| {
-                        player.can_reuse_for_url(&url) && player.load_replay(ctx, &url, &token).is_ok()
+                        player.can_reuse_for_url(&url)
+                            && player.load_replay(ctx, &url, &token).is_ok()
                     });
                     if !reused {
                         self.player = None;
@@ -596,7 +624,8 @@ impl CompetitorsUi {
             && self.player_work.is_none()
             && self.player_error.is_none()
         {
-            let (video, seconds, autoplay) = (target.video.clone(), target.seconds, target.autoplay);
+            let (video, seconds, autoplay) =
+                (target.video.clone(), target.seconds, target.autoplay);
             self.player_work = Some(spawn(ctx, move |access| {
                 let url = competitors::player_url(access, &video, seconds, autoplay)?;
                 Ok((url, access.clone(), Preferences::load()))
@@ -632,7 +661,11 @@ impl CompetitorsUi {
         if let Some(notice) = &self.notice {
             ui.label(RichText::new(notice).small().color(MUTED));
         }
-        if self.pulls.as_ref().is_none_or(|(key, _, _)| Some(key) != self.pulls_key().as_ref()) {
+        if self
+            .pulls
+            .as_ref()
+            .is_none_or(|(key, _, _)| Some(key) != self.pulls_key().as_ref())
+        {
             ui.label(RichText::new("Loading pulls…").color(MUTED));
             return;
         }
@@ -683,15 +716,22 @@ impl CompetitorsUi {
                 });
             ui.add_space(8.0);
             for (difficulty, label) in [(HEROIC, "Heroic"), (MYTHIC, "Mythic")] {
-                if crate::stream_widgets::tab(ui, label, self.difficulty == difficulty, 72.0).clicked() {
+                if crate::stream_widgets::tab(ui, label, self.difficulty == difficulty, 72.0)
+                    .clicked()
+                {
                     self.difficulty = difficulty;
                     self.boss = None;
                 }
             }
             ui.add_space(8.0);
             for guild in &overview.guilds {
-                if crate::stream_widgets::tab(ui, &guild.name, self.guild.as_ref() == Some(&guild.id), 84.0)
-                    .clicked()
+                if crate::stream_widgets::tab(
+                    ui,
+                    &guild.name,
+                    self.guild.as_ref() == Some(&guild.id),
+                    84.0,
+                )
+                .clicked()
                 {
                     self.guild = Some(guild.id.clone());
                     self.boss = None;
@@ -716,9 +756,13 @@ impl CompetitorsUi {
     fn draw_video(&mut self, ui: &mut egui::Ui, height: f32) {
         let width = ui.available_width();
         let video_height = (width * 9.0 / 16.0).min(height - 230.0).max(200.0);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, video_height), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 5.0, Color32::from_rgb(10, 12, 16));
-        let selected = self.selected_pull().map(|(index, pull)| (index, pull.clone()));
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(width, video_height), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(rect, 5.0, Color32::from_rgb(10, 12, 16));
+        let selected = self
+            .selected_pull()
+            .map(|(index, pull)| (index, pull.clone()));
         let message = match &selected {
             None => Some("Pick a pull"),
             Some((_, pull)) if pull.videos.is_empty() => Some("No video for this pull"),
@@ -736,13 +780,19 @@ impl CompetitorsUi {
                 MUTED,
             );
         }
-        if selected.as_ref().is_some_and(|(_, pull)| !pull.videos.is_empty()) {
+        if selected
+            .as_ref()
+            .is_some_and(|(_, pull)| !pull.videos.is_empty())
+        {
             self.rect = Some(rect);
         }
         let Some((index, pull)) = selected else {
             return;
         };
-        let boss_name = self.selection().map(|(_, boss)| boss.name.clone()).unwrap_or_default();
+        let boss_name = self
+            .selection()
+            .map(|(_, boss)| boss.name.clone())
+            .unwrap_or_default();
         let show = self.show();
         let count = self.selection().map_or(0, |(_, boss)| boss.pulls.len());
         ui.add_space(8.0);
@@ -753,9 +803,17 @@ impl CompetitorsUi {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{boss_name} · Pull {}", index + 1)).strong().color(TEXT));
+                    ui.label(
+                        RichText::new(format!("{boss_name} · Pull {}", index + 1))
+                            .strong()
+                            .color(TEXT),
+                    );
                     if show.progress || pull.kill {
-                        ui.label(RichText::new(pull.progress()).strong().color(pull_color(&pull)));
+                        ui.label(
+                            RichText::new(pull.progress())
+                                .strong()
+                                .color(pull_color(&pull)),
+                        );
                     }
                     if show.duration {
                         ui.label(RichText::new(clock(pull.duration_seconds())).color(TEXT));
@@ -767,21 +825,33 @@ impl CompetitorsUi {
                         ui.label(RichText::new(when(pull.start_ms)).color(MUTED));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(index + 1 < count, egui::Button::new("Next pull")).clicked() {
+                        if ui
+                            .add_enabled(index + 1 < count, egui::Button::new("Next pull"))
+                            .clicked()
+                        {
                             self.select(index + 1, true);
                         }
-                        if ui.add_enabled(index > 0, egui::Button::new("Previous pull")).clicked() {
+                        if ui
+                            .add_enabled(index > 0, egui::Button::new("Previous pull"))
+                            .clicked()
+                        {
                             self.select(index - 1, true);
                         }
                         if pull.videos.len() > 1 {
-                            let current = self.video_of(&pull).map(|video| video.pov.clone()).unwrap_or_default();
+                            let current = self
+                                .video_of(&pull)
+                                .map(|video| video.pov.clone())
+                                .unwrap_or_default();
                             let mut picked = None;
                             egui::ComboBox::from_id_salt("competitor-pov")
                                 .selected_text(&current)
                                 .width(140.0)
                                 .show_ui(ui, |ui| {
                                     for video in &pull.videos {
-                                        if ui.selectable_label(video.pov == current, &video.pov).clicked() {
+                                        if ui
+                                            .selectable_label(video.pov == current, &video.pov)
+                                            .clicked()
+                                        {
                                             picked = Some(video.pov.clone());
                                         }
                                     }
@@ -802,11 +872,19 @@ impl CompetitorsUi {
     }
 
     fn draw_notes(&mut self, ui: &mut egui::Ui, pull: &Pull) {
-        let Some((_, notes, _)) = self.notes.as_ref().filter(|(key, _, _)| Some(key) == self.notes_key().as_ref()) else {
+        let Some((_, notes, _)) = self
+            .notes
+            .as_ref()
+            .filter(|(key, _, _)| Some(key) == self.notes_key().as_ref())
+        else {
             return;
         };
         let notes: BossNotes = notes.clone();
-        let saving = self.notes_work.as_ref().is_some_and(|(_, _, saving)| *saving) || self.notes_save.is_some();
+        let saving = self
+            .notes_work
+            .as_ref()
+            .is_some_and(|(_, _, saving)| *saving)
+            || self.notes_save.is_some();
         egui::Frame::new()
             .fill(Color32::from_rgb(29, 32, 38))
             .corner_radius(5.0)
@@ -821,7 +899,10 @@ impl CompetitorsUi {
                                 .hint_text("1:20")
                                 .desired_width(52.0),
                         );
-                        if ui.add_enabled(self.fight_ms().is_some(), egui::Button::new("Now")).clicked() {
+                        if ui
+                            .add_enabled(self.fight_ms().is_some(), egui::Button::new("Now"))
+                            .clicked()
+                        {
                             if let Some(ms) = self.fight_ms() {
                                 self.note_time = clock(ms / 1000);
                             }
@@ -858,9 +939,13 @@ impl CompetitorsUi {
                     .show(ui, |ui| {
                         for (index, note) in notes.notes.iter().enumerate() {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(clock(note.at_ms / 1000)).small().color(MUTED));
+                                ui.label(
+                                    RichText::new(clock(note.at_ms / 1000)).small().color(MUTED),
+                                );
                                 if notes.can_edit
-                                    && ui.add_enabled(!saving, egui::Button::new("Remove").small()).clicked()
+                                    && ui
+                                        .add_enabled(!saving, egui::Button::new("Remove").small())
+                                        .clicked()
                                 {
                                     remove = Some(index);
                                 }
@@ -929,17 +1014,36 @@ impl CompetitorsUi {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut guild.name).hint_text("Name").desired_width(140.0).char_limit(40));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut guild.name)
+                                        .hint_text("Name")
+                                        .desired_width(140.0)
+                                        .char_limit(40),
+                                );
                                 egui::ComboBox::from_id_salt(("competitor-region", index))
                                     .selected_text(guild.region.to_uppercase())
                                     .width(60.0)
                                     .show_ui(ui, |ui| {
                                         for region in competitors::REGIONS {
-                                            ui.selectable_value(&mut guild.region, region.to_string(), region.to_uppercase());
+                                            ui.selectable_value(
+                                                &mut guild.region,
+                                                region.to_string(),
+                                                region.to_uppercase(),
+                                            );
                                         }
                                     });
-                                ui.add(egui::TextEdit::singleline(&mut guild.realm).hint_text("Realm").desired_width(140.0).char_limit(64));
-                                ui.add(egui::TextEdit::singleline(&mut guild.guild).hint_text("Guild on Raider.IO").desired_width(160.0).char_limit(40));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut guild.realm)
+                                        .hint_text("Realm")
+                                        .desired_width(140.0)
+                                        .char_limit(64),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut guild.guild)
+                                        .hint_text("Guild on Raider.IO")
+                                        .desired_width(160.0)
+                                        .char_limit(40),
+                                );
                                 ui.checkbox(&mut guild.visible, "Show");
                                 if ui.button("Remove").clicked() {
                                     remove_guild = Some(index);
@@ -949,9 +1053,24 @@ impl CompetitorsUi {
                             for (number, pov) in guild.povs.iter_mut().enumerate() {
                                 ui.horizontal(|ui| {
                                     ui.add_space(16.0);
-                                    ui.add(egui::TextEdit::singleline(&mut pov.name).hint_text("Stream name").desired_width(124.0).char_limit(40));
-                                    ui.add(egui::TextEdit::singleline(&mut pov.twitch).hint_text("Twitch name").desired_width(140.0).char_limit(25));
-                                    ui.add(egui::TextEdit::singleline(&mut pov.youtube).hint_text("YouTube channel id (UC…)").desired_width(220.0).char_limit(24));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut pov.name)
+                                            .hint_text("Stream name")
+                                            .desired_width(124.0)
+                                            .char_limit(40),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut pov.twitch)
+                                            .hint_text("Twitch name")
+                                            .desired_width(140.0)
+                                            .char_limit(25),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut pov.youtube)
+                                            .hint_text("YouTube channel id (UC…)")
+                                            .desired_width(220.0)
+                                            .char_limit(24),
+                                    );
                                     if ui.small_button("Remove").clicked() {
                                         remove_pov = Some(number);
                                     }
@@ -999,7 +1118,9 @@ impl CompetitorsUi {
             save = ui
                 .add_enabled(!saving && problem.is_none(), egui::Button::new("Save"))
                 .clicked();
-            cancel = ui.add_enabled(!saving, egui::Button::new("Cancel")).clicked();
+            cancel = ui
+                .add_enabled(!saving, egui::Button::new("Cancel"))
+                .clicked();
             if let Some(message) = problem.or_else(|| self.setup_error.clone()) {
                 ui.label(RichText::new(message).small().color(ERROR));
             }
@@ -1008,7 +1129,9 @@ impl CompetitorsUi {
             let next = setup.clone();
             self.setup_error = None;
             self.setup_work = Some((
-                spawn(ui.ctx(), move |access| competitors::save_setup(access, &next)),
+                spawn(ui.ctx(), move |access| {
+                    competitors::save_setup(access, &next)
+                }),
                 true,
             ));
         }
@@ -1041,7 +1164,11 @@ impl CompetitorsUi {
         for (encounter, name, count, kill) in &bosses {
             let selected = self.boss == Some(*encounter);
             let response = egui::Frame::new()
-                .fill(if selected { Color32::from_rgb(42, 46, 55) } else { Color32::TRANSPARENT })
+                .fill(if selected {
+                    Color32::from_rgb(42, 46, 55)
+                } else {
+                    Color32::TRANSPARENT
+                })
                 .corner_radius(4.0)
                 .inner_margin(egui::Margin::symmetric(8, 3))
                 .show(ui, |ui| {
@@ -1077,7 +1204,11 @@ impl CompetitorsUi {
         let best = boss.best();
         let kill = boss.killed().map(|_| rows.len() - 1);
         let show = self.show();
-        let nights = if show.nights { nights(&rows) } else { Vec::new() };
+        let nights = if show.nights {
+            nights(&rows)
+        } else {
+            Vec::new()
+        };
         let selected_index = self.selected_pull().map(|(index, _)| index);
         let mut jump = None;
         ui.horizontal(|ui| {
@@ -1143,18 +1274,42 @@ impl CompetitorsUi {
                 }
                 let y = rect.center().y;
                 let font = egui::FontId::proportional(13.0);
-                painter.text(egui::pos2(rect.left() + 10.0, y), egui::Align2::LEFT_CENTER, format!("#{}", index + 1), font.clone(), MUTED);
+                painter.text(
+                    egui::pos2(rect.left() + 10.0, y),
+                    egui::Align2::LEFT_CENTER,
+                    format!("#{}", index + 1),
+                    font.clone(),
+                    MUTED,
+                );
                 if show.progress || pull.kill {
-                    painter.text(egui::pos2(rect.left() + 58.0, y), egui::Align2::LEFT_CENTER, pull.progress(), font.clone(), pull_color(pull));
+                    painter.text(
+                        egui::pos2(rect.left() + 58.0, y),
+                        egui::Align2::LEFT_CENTER,
+                        pull.progress(),
+                        font.clone(),
+                        pull_color(pull),
+                    );
                 }
                 if show.duration {
-                    painter.text(egui::pos2(rect.right() - 70.0, y), egui::Align2::RIGHT_CENTER, clock(pull.duration_seconds()), font.clone(), TEXT);
+                    painter.text(
+                        egui::pos2(rect.right() - 70.0, y),
+                        egui::Align2::RIGHT_CENTER,
+                        clock(pull.duration_seconds()),
+                        font.clone(),
+                        TEXT,
+                    );
                 }
                 if show.time {
                     let time = crate::stream_time::pull_start_time(pull.start_ms)
                         .map(|(at, _)| format!("{:02}:{:02}", at.hour(), at.minute()))
                         .unwrap_or_default();
-                    painter.text(egui::pos2(rect.right() - 8.0, y), egui::Align2::RIGHT_CENTER, time, font, MUTED);
+                    painter.text(
+                        egui::pos2(rect.right() - 8.0, y),
+                        egui::Align2::RIGHT_CENTER,
+                        time,
+                        font,
+                        MUTED,
+                    );
                 }
                 if pull.videos.is_empty() {
                     response.clone().on_hover_text("No video");
@@ -1211,7 +1366,10 @@ mod tests {
     fn opens_on_the_boss_in_progress_at_its_latest_pull() {
         let ui = opened();
         assert_eq!(ui.boss, Some(3492));
-        assert_eq!(ui.selected_pull().map(|(index, pull)| (index, pull.id)), Some((2, 4)));
+        assert_eq!(
+            ui.selected_pull().map(|(index, pull)| (index, pull.id)),
+            Some((2, 4))
+        );
         let target = ui.target.as_ref().unwrap();
         assert_eq!(
             (target.video.key().as_str(), target.seconds, target.autoplay),
@@ -1248,11 +1406,20 @@ mod tests {
         second.provider = competitors::Provider::Twitch;
         second.id = "2617000001".into();
         pull.videos.push(second);
-        assert_eq!(ui.video_of(&pull).map(|video| video.pov.as_str()), Some("Team stream"));
+        assert_eq!(
+            ui.video_of(&pull).map(|video| video.pov.as_str()),
+            Some("Team stream")
+        );
         ui.pov = Some("Raider".into());
-        assert_eq!(ui.video_of(&pull).map(|video| video.key()), Some("twitch/2617000001".into()));
+        assert_eq!(
+            ui.video_of(&pull).map(|video| video.key()),
+            Some("twitch/2617000001".into())
+        );
         pull.videos.truncate(1);
-        assert_eq!(ui.video_of(&pull).map(|video| video.pov.as_str()), Some("Team stream"));
+        assert_eq!(
+            ui.video_of(&pull).map(|video| video.pov.as_str()),
+            Some("Team stream")
+        );
     }
 
     #[test]
@@ -1274,7 +1441,10 @@ mod tests {
         let pulls = pulls();
         let nights = nights(&pulls.bosses[1].pulls);
         // 06:39 and 06:42 UTC end one night; 17:25 UTC starts the next, the same local day.
-        assert_eq!(nights.iter().map(|(_, first)| *first).collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(
+            nights.iter().map(|(_, first)| *first).collect::<Vec<_>>(),
+            [0, 2]
+        );
         assert_eq!(nights[0].0, "Thu 3 Sep 08:39");
         assert_eq!(nights[1].0, "Thu 3 Sep 19:25");
         assert_eq!(when(1_788_460_943_743), "Thu 3 Sep, 20:42 CEST");
