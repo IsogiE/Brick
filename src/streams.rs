@@ -408,7 +408,7 @@ pub(crate) fn request(
     let body = download::read_response(
         response,
         if status.is_success() {
-            if path.starts_with("/v1/streams/vods") {
+            if path.starts_with("/v1/streams/vods") || path.starts_with("/v1/competitors/pulls") {
                 32 * 1024 * 1024
             } else {
                 2 * 1024 * 1024

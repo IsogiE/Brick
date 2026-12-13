@@ -65,6 +65,8 @@ pub struct StreamsUi {
     selected: Option<Stream>,
     focused: Option<(String, String)>,
     recordings_open: bool,
+    competitors_open: bool,
+    competitors: crate::competitors_ui::CompetitorsUi,
     recordings: Option<Rc<Vec<Vod>>>,
     recordings_library: crate::recordings_ui::Library,
     recordings_attempted: bool,
@@ -124,6 +126,8 @@ impl Default for StreamsUi {
             selected: None,
             focused: None,
             recordings_open: false,
+            competitors_open: false,
+            competitors: Default::default(),
             recordings: None,
             recordings_library: crate::recordings_ui::Library::default(),
             recordings_attempted: false,
@@ -170,11 +174,12 @@ impl StreamsUi {
     }
 
     pub fn reviewing(&self) -> bool {
-        self.review.active() && !self.recordings_open
+        self.review.active() && !self.recordings_open && !self.competitors_open
     }
 
     pub fn fullscreen(&self) -> bool {
-        self.player
+        (self.competitors_open && self.competitors.fullscreen())
+            || self.player
             .as_ref()
             .is_some_and(StreamPlayer::is_fullscreen)
             || self
@@ -187,6 +192,17 @@ impl StreamsUi {
         // Let a fullscreen pull menu consume Escape before closing the video.
         let mut exit = !egui::Popup::is_any_open(ui.ctx())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if self.competitors_open {
+            ui.horizontal(|ui| {
+                exit |= ui
+                    .add_sized(egui::vec2(128.0, 32.0), egui::Button::new("Exit fullscreen"))
+                    .clicked();
+            });
+            let rect = ui.available_rect_before_wrap();
+            ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
+            self.competitors.draw_fullscreen(rect, exit);
+            return;
+        }
         let mut command = None;
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(12, 4))
@@ -424,6 +440,10 @@ impl StreamsUi {
         }
         if !active {
             self.stop_player();
+            self.competitors.stop();
+        }
+        if active && self.competitors_open {
+            self.competitors.tick(ctx);
         }
         self.tick_guild_switch(ctx);
         self.twitch.tick(ctx);
@@ -899,7 +919,7 @@ impl StreamsUi {
         crate::stream_widgets::style(ui);
         self.finish_recording_review();
         self.player_rect = None;
-        if self.review.active() && !self.recordings_open {
+        if self.review.active() && !self.recordings_open && !self.competitors_open {
             if let Some(stream) = self.selected.clone() {
                 let span = self.review.report_span();
                 let key = (
@@ -1078,6 +1098,11 @@ impl StreamsUi {
             self.draw_recordings(ui);
             self.draw_editor(ui.ctx());
             self.draw_recording_removal(ui.ctx());
+            return;
+        }
+        if self.competitors_open {
+            self.competitors.draw(ui);
+            self.draw_editor(ui.ctx());
             return;
         }
         let snapshot = self.snapshot.clone();
@@ -1381,16 +1406,34 @@ impl StreamsUi {
     }
 
     fn draw_mode_tabs(&mut self, ui: &mut egui::Ui) {
-        let live =
-            crate::stream_widgets::tab(ui, "Live streams", !self.recordings_open, 116.0).clicked();
+        let current = (self.recordings_open, self.competitors_open);
+        let live = crate::stream_widgets::tab(ui, "Live streams", current == (false, false), 116.0)
+            .clicked();
         let vod = crate::stream_widgets::tab(ui, "VODs", self.recordings_open, 88.0).clicked();
-        if (live && self.recordings_open) || (vod && !self.recordings_open) {
-            self.recordings_open = vod;
+        let competitors =
+            crate::stream_widgets::tab(ui, "RWF Guilds", self.competitors_open, 112.0).clicked();
+        let next = if live {
+            (false, false)
+        } else if vod {
+            (true, false)
+        } else if competitors {
+            (false, true)
+        } else {
+            current
+        };
+        if next != current {
+            (self.recordings_open, self.competitors_open) = next;
             self.confirm_remove_recording = None;
             self.focused = None;
             self.selected = None;
             self.notice = None;
-            self.park_player();
+            if self.competitors_open {
+                // One video view at a time: the competitor player replaces this one.
+                self.stop_player();
+            } else {
+                self.competitors.stop();
+                self.park_player();
+            }
             if self.recordings_open {
                 self.start(ui.ctx(), Action::Recordings);
             }
@@ -1880,6 +1923,12 @@ impl StreamsUi {
         } else {
             self.update_primary_player(frame, ctx, allowed)
         };
+        self.competitors.update_player(
+            frame,
+            ctx,
+            allowed && !denied && self.competitors_open,
+            &self.provider_sessions,
+        );
         let primary_fullscreen = self
             .player
             .as_ref()
@@ -1923,6 +1972,12 @@ impl StreamsUi {
     ) -> bool {
         if !allowed {
             self.stop_player();
+            return false;
+        }
+        if self.competitors_open {
+            if self.player.is_some() {
+                self.stop_player();
+            }
             return false;
         }
         if self.recordings_open {
@@ -2463,7 +2518,7 @@ fn live_people(streams: &[Stream]) -> Vec<&Stream> {
     people
 }
 
-fn access_token() -> Result<crate::guild::Access, streams::Error> {
+pub(crate) fn access_token() -> Result<crate::guild::Access, streams::Error> {
     refreshed_token_result(discord_auth::refreshed_access_token())
 }
 
