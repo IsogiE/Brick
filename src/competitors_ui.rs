@@ -9,7 +9,7 @@ use crate::stream_preferences::Preferences;
 use crate::stream_widgets::{ACCENT, MUTED, TEXT};
 use crate::streams::{self, Provider};
 use eframe::egui::{self, Color32, RichText};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -58,7 +58,7 @@ const RETRY: Duration = Duration::from_secs(20);
 
 type Reply<T> = mpsc::Receiver<Result<T, streams::Error>>;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct PullsKey {
     guild: String,
     raid: String,
@@ -86,6 +86,9 @@ pub struct CompetitorsUi {
     difficulty: u64,
     guild: Option<String>,
     pulls: Option<(PullsKey, Pulls, Instant)>,
+    /// Every guild, raid and difficulty read this session, so switching back
+    /// shows at once while a refresh runs.
+    pulls_cache: HashMap<PullsKey, (Pulls, Instant)>,
     pulls_work: Option<(PullsKey, Reply<Pulls>)>,
     pulls_retry: Option<(PullsKey, Instant)>,
     boss: Option<u64>,
@@ -105,6 +108,8 @@ pub struct CompetitorsUi {
     bests_only: bool,
     /// Where the pull's seek bar is being dragged, in fight time.
     scrub_ms: Option<i64>,
+    /// The video sync an officer is typing, by pull.
+    sync_edit: Option<(u64, String)>,
     /// Raid nights folded in the list, by boss and the night's first pull.
     closed_nights: HashSet<(u64, usize)>,
     // Officers' setup panel: open while `setup_open`, edited in `setup`.
@@ -132,6 +137,7 @@ impl Default for CompetitorsUi {
             difficulty: MYTHIC,
             guild: None,
             pulls: None,
+            pulls_cache: HashMap::new(),
             pulls_work: None,
             pulls_retry: None,
             boss: None,
@@ -148,6 +154,7 @@ impl Default for CompetitorsUi {
             video_filter: VideoFilter::All,
             bests_only: false,
             scrub_ms: None,
+            sync_edit: None,
             closed_nights: HashSet::new(),
             setup_open: false,
             setup: None,
@@ -199,6 +206,37 @@ fn divider(ui: &mut egui::Ui, height: f32) {
 
 const CONTROL_ROW: f32 = 30.0;
 const SCRUB_ROW: f32 = 22.0;
+const KNOB: f32 = 6.0;
+/// Room the officers' video sync box takes on the seek bar's row.
+const SYNC_WIDTH: f32 = 170.0;
+
+/// A video sync as officers type it: seconds, signed, up to one decimal.
+fn format_sync(offset_ms: i64) -> String {
+    if offset_ms == 0 {
+        return "0".into();
+    }
+    let text = format!("{:+.1}", offset_ms as f64 / 1000.0);
+    text.trim_end_matches(".0").to_owned()
+}
+
+/// Reads a typed video sync: "2.5", "+2.5", "-1", "−1.5 s". `None` when it is
+/// not a number or is more than the server keeps.
+fn parse_sync(text: &str) -> Option<i64> {
+    let text = text
+        .trim()
+        .trim_end_matches('s')
+        .trim()
+        .replace('−', "-")
+        .replace(',', ".");
+    let text = if text.is_empty() {
+        "0".to_string()
+    } else {
+        text
+    };
+    let seconds: f64 = text.parse().ok().filter(|s: &f64| s.is_finite())?;
+    let ms = (seconds * 10.0).round() as i64 * 100;
+    (ms.abs() <= boss_timeline::MAX_SYNC_MS).then_some(ms)
+}
 
 /// A row whose controls all share one height and sit centred on it.
 fn control_row<R>(ui: &mut egui::Ui, height: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -485,10 +523,13 @@ impl CompetitorsUi {
                 self.pulls_work = None;
                 match result {
                     Ok(pulls) if Some(&key) == self.pulls_key().as_ref() => {
+                        self.pulls_cache.insert(key.clone(), (pulls.clone(), now));
                         self.adopt_pulls(key, pulls);
                         self.notice = None;
                     }
-                    Ok(_) => {}
+                    Ok(pulls) => {
+                        self.pulls_cache.insert(key, (pulls, now));
+                    }
                     Err(error) => {
                         self.notice = Some(error.message);
                         self.pulls_retry = Some((key, now + RETRY));
@@ -499,6 +540,16 @@ impl CompetitorsUi {
             }
         }
         if let Some(key) = self.pulls_key() {
+            let shown = self
+                .pulls
+                .as_ref()
+                .is_some_and(|(loaded, _, _)| *loaded == key);
+            if let Some((pulls, read)) = self.pulls_cache.get(&key).filter(|_| !shown).cloned() {
+                self.adopt_pulls(key.clone(), pulls);
+                if let Some((_, _, at)) = &mut self.pulls {
+                    *at = read;
+                }
+            }
             let stale = self.pulls.as_ref().is_none_or(|(loaded, _, read)| {
                 *loaded != key || now.duration_since(*read) >= PULLS_REFRESH
             });
@@ -644,7 +695,7 @@ impl CompetitorsUi {
                 .or_else(|| boss.pulls.len().checked_sub(1))
         });
         match index {
-            Some(index) => self.select(index, false),
+            Some(index) => self.select(index, true),
             None => {
                 self.pull = None;
                 self.target = None;
@@ -707,14 +758,16 @@ impl CompetitorsUi {
             .unwrap_or(0)
     }
 
-    /// Moves one pull's video by `change_ms` and keeps playing the same moment.
-    fn nudge(&mut self, pull: &Pull, change_ms: i64) {
+    /// Sets one pull's video sync and keeps playing the same moment.
+    fn set_sync(&mut self, pull: &Pull, offset_ms: i64) {
         let Some((_, notes, _)) = &self.notes else {
             return;
         };
+        if offset_ms == self.sync_ms(pull.id) {
+            return;
+        }
         let mut next = notes.clone();
-        let offset = (self.sync_ms(pull.id) + change_ms)
-            .clamp(-boss_timeline::MAX_SYNC_MS, boss_timeline::MAX_SYNC_MS);
+        let offset = offset_ms.clamp(-boss_timeline::MAX_SYNC_MS, boss_timeline::MAX_SYNC_MS);
         if offset == 0 {
             next.syncs.remove(&pull.id);
         } else {
@@ -1051,46 +1104,16 @@ impl CompetitorsUi {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (next, previous) = (self.step(index, 1), self.step(index, -1));
                         if ui
-                            .add_enabled(next.is_some(), egui::Button::new("Next pull"))
+                            .add_enabled(next.is_some(), egui::Button::new("Next"))
                             .clicked()
                         {
                             self.select(next.unwrap_or(index), true);
                         }
                         if ui
-                            .add_enabled(previous.is_some(), egui::Button::new("Previous pull"))
+                            .add_enabled(previous.is_some(), egui::Button::new("Previous"))
                             .clicked()
                         {
                             self.select(previous.unwrap_or(index), true);
-                        }
-                        let officer = self
-                            .notes
-                            .as_ref()
-                            .is_some_and(|(_, notes, _)| notes.can_edit);
-                        if officer && !pull.videos.is_empty() {
-                            ui.add_space(4.0);
-                            divider(ui, 20.0);
-                            ui.add_space(4.0);
-                            let offset = self.sync_ms(pull.id) / 1000;
-                            if ui.button("+").on_hover_text("Video 1 s later").clicked() {
-                                self.nudge(&pull, 1000);
-                            }
-                            let text = match offset {
-                                0 => "0s".to_string(),
-                                o if o > 0 => format!("+{o}s"),
-                                o => format!("−{}s", -o),
-                            };
-                            ui.add_sized(
-                                egui::vec2(40.0, CONTROL_ROW - 2.0),
-                                egui::Label::new(RichText::new(text).color(if offset == 0 {
-                                    TEXT
-                                } else {
-                                    LATE
-                                })),
-                            );
-                            if ui.button("−").on_hover_text("Video 1 s earlier").clicked() {
-                                self.nudge(&pull, -1000);
-                            }
-                            ui.label(RichText::new("Video sync").small().color(MUTED));
                         }
                     });
                 });
@@ -1117,21 +1140,34 @@ impl CompetitorsUi {
             .map(|(_, notes, _)| notes.notes.iter().map(|note| note.at_ms).collect())
             .unwrap_or_default();
         let font = egui::FontId::proportional(12.5);
+        let officer = self
+            .notes
+            .as_ref()
+            .is_some_and(|(_, notes, _)| notes.can_edit);
         let mut seek = None;
+        let mut synced = None;
         control_row(ui, SCRUB_ROW, |ui| {
-            let shown = self.scrub_ms.or(playing).unwrap_or(0).clamp(0, length_ms);
+            let now = self.scrub_ms.or(playing).unwrap_or(0).max(0);
+            let shown = now.min(length_ms);
+            // Past the pull's end the stream plays on: the clock keeps counting,
+            // dimmed, and the knob rests at the end.
             ui.add_sized(
                 egui::vec2(44.0, SCRUB_ROW),
                 egui::Label::new(
-                    RichText::new(clock(shown / 1000))
+                    RichText::new(clock(now / 1000))
                         .font(font.clone())
-                        .color(TEXT),
+                        .color(if now > length_ms { MUTED } else { TEXT }),
                 ),
             );
-            let width = (ui.available_width() - 52.0).max(40.0);
+            let reserve = if officer { 52.0 + SYNC_WIDTH } else { 52.0 };
+            let width = (ui.available_width() - reserve).max(40.0);
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(width, SCRUB_ROW), egui::Sense::click_and_drag());
-            let track = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 6.0));
+            // The knob's radius stays inside the bar at either end.
+            let track = egui::Rect::from_center_size(
+                rect.center(),
+                egui::vec2((rect.width() - 2.0 * KNOB).max(1.0), 6.0),
+            );
             let at = |ms: i64| track.left() + track.width() * (ms as f32 / length_ms as f32);
             let painter = ui.painter_at(rect.expand(2.0));
             painter.rect_filled(track, 3.0, BAR);
@@ -1144,7 +1180,7 @@ impl CompetitorsUi {
                     egui::Stroke::new(2.0_f32, LATE),
                 );
             }
-            painter.circle_filled(egui::pos2(at(shown), track.center().y), 6.0, TEXT);
+            painter.circle_filled(egui::pos2(at(shown), track.center().y), KNOB, TEXT);
             let pointer = |pos: egui::Pos2| {
                 (((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) * length_ms as f32) as i64
             };
@@ -1167,13 +1203,52 @@ impl CompetitorsUi {
                 egui::vec2(44.0, SCRUB_ROW),
                 egui::Label::new(
                     RichText::new(clock(length_ms / 1000))
-                        .font(font)
+                        .font(font.clone())
                         .color(MUTED),
                 ),
             );
+            if officer {
+                // Officers type how far this pull's video is off, in seconds.
+                ui.add_space(8.0);
+                divider(ui, 16.0);
+                ui.add_space(8.0);
+                ui.label(RichText::new("Video sync").font(font.clone()).color(MUTED));
+                let editing = self
+                    .sync_edit
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == pull.id);
+                if !editing {
+                    self.sync_edit = None;
+                }
+                let current = format_sync(self.sync_ms(pull.id));
+                let mut text = self
+                    .sync_edit
+                    .as_ref()
+                    .map_or_else(|| current.clone(), |(_, text)| text.clone());
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut text)
+                        .id_salt(("competitor-sync", pull.id))
+                        .desired_width(52.0)
+                        .horizontal_align(egui::Align::Center)
+                        .font(font.clone())
+                        .text_color(if current == "0" { TEXT } else { LATE }),
+                );
+                ui.label(RichText::new("s").font(font).color(MUTED));
+                if response.has_focus() || response.changed() {
+                    self.sync_edit = Some((pull.id, text.clone()));
+                }
+                if response.lost_focus() {
+                    synced = parse_sync(&text);
+                    self.sync_edit = None;
+                }
+                response.on_hover_text("Seconds this pull's video is off, like 2.5 or -1");
+            }
         });
         if let Some(ms) = seek {
             self.seek_to(pull, ms, true);
+        }
+        if let Some(offset) = synced {
+            self.set_sync(pull, offset);
         }
     }
 
@@ -1502,7 +1577,7 @@ impl CompetitorsUi {
                         ui,
                         "competitor-boss",
                         RichText::new(&boss_name).strong().color(TEXT),
-                        170.0,
+                        ui.available_width(),
                         |ui| {
                             for (id, name, count, killed) in &bosses {
                                 let text = match killed {
@@ -1519,6 +1594,8 @@ impl CompetitorsUi {
                             }
                         },
                     );
+                });
+                control_row(ui, 22.0, |ui| {
                     ui.label(RichText::new(format!("{} pulls", rows.len())).color(MUTED));
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
@@ -2035,7 +2112,7 @@ mod tests {
         let target = ui.target.as_ref().unwrap();
         assert_eq!(
             (target.video.key().as_str(), target.seconds, target.autoplay),
-            ("youtube/7GfnGVMNexI", 2694.0, false)
+            ("youtube/7GfnGVMNexI", 2694.0, true)
         );
     }
 
@@ -2178,9 +2255,7 @@ mod tests {
         let key = ui.notes_key().unwrap();
         ui.notes = Some((key, notes(true), Instant::now()));
         let pull = ui.selected_pull().unwrap().1.clone();
-        ui.nudge(&pull, 1000);
-        ui.nudge(&pull, 1000);
-        ui.nudge(&pull, 1000);
+        ui.set_sync(&pull, 3000);
         // 2689 s into the archive, 5 s usual delay, nudged 3 s later.
         assert_eq!(
             ui.target.as_ref().map(|target| target.seconds),
@@ -2193,7 +2268,7 @@ mod tests {
             ui.target.as_ref().map(|target| target.seconds),
             Some(2777.0)
         );
-        ui.nudge(&pull, -3000);
+        ui.set_sync(&pull, 0);
         assert!(ui.notes_save.as_ref().unwrap().syncs.is_empty());
         // Other pulls keep the usual delay.
         assert_eq!(ui.sync_ms(2), 0);
@@ -2215,5 +2290,19 @@ mod tests {
         assert!(BossNotes::parse(&own).unwrap().syncs.is_empty());
         let wrong = json!({ "encounter": 3492, "difficulty": 5, "revision": 2, "notes": [], "syncs": { "4": 600_001 } });
         assert!(BossNotes::parse(&wrong).is_none());
+    }
+
+    #[test]
+    fn a_typed_video_sync_reads_as_tenths_of_a_second() {
+        assert_eq!(parse_sync("2.5"), Some(2500));
+        assert_eq!(parse_sync("+2.5 s"), Some(2500));
+        assert_eq!(parse_sync("−1"), Some(-1000));
+        assert_eq!(parse_sync("-0,3"), Some(-300));
+        assert_eq!(parse_sync(""), Some(0));
+        assert_eq!(parse_sync("601"), None);
+        assert_eq!(parse_sync("abc"), None);
+        assert_eq!(format_sync(2500), "+2.5");
+        assert_eq!(format_sync(-1000), "-1");
+        assert_eq!(format_sync(0), "0");
     }
 }
