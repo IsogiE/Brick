@@ -13,11 +13,15 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// How long before Raider.IO's start time a pull opens. Measured on Liquid's
-/// YouTube archives, the stream shows a pull 4 to 7 s after that time (16 s
-/// before it on one archive), so opening right at it shows the pull from its
-/// first seconds. Opening earlier lands on the previous pull's frozen results.
-const PULL_LEAD_MS: i64 = 0;
+/// How far a stream runs behind Raider.IO's pull times. Measured on Liquid's
+/// YouTube archives (Ula'tek Mythic, checked on the stream's own encounter
+/// timer): pull 296 showed 4.5 s, pulls 170 and 177 6 and 7 s after Raider.IO's
+/// start; one other archive ran 16 s ahead. A pull opens at its start plus
+/// this delay, and note times count from that same point.
+const STREAM_DELAY_MS: i64 = 5_000;
+
+/// Height of the pull list's header row.
+const HEADER_ROW: f32 = 26.0;
 
 /// Which pulls the pull list shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -107,6 +111,8 @@ pub struct CompetitorsUi {
     /// The POV picked last; pulls without it play their first POV.
     pov: Option<String>,
     video_filter: VideoFilter,
+    /// The next scroll puts the chosen pull at the top (a night's first pull).
+    scroll_top: bool,
     // Officers' setup panel: open while `setup_open`, edited in `setup`.
     setup_open: bool,
     setup: Option<Setup>,
@@ -146,6 +152,7 @@ impl Default for CompetitorsUi {
             notice: None,
             pov: None,
             video_filter: VideoFilter::All,
+            scroll_top: false,
             setup_open: false,
             setup: None,
             setup_work: None,
@@ -184,6 +191,48 @@ fn take<T>(work: &mut Option<Reply<T>>) -> Option<Result<T, streams::Error>> {
     };
     *work = None;
     Some(result)
+}
+
+/// Height of a row of buttons, boxes and dropdowns.
+const CONTROL_ROW: f32 = 30.0;
+
+/// A row whose controls all share one height and sit centred on it.
+fn control_row<R>(ui: &mut egui::Ui, height: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let size = egui::vec2(ui.available_width(), height);
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_size(size);
+            ui.spacing_mut().interact_size.y = height - 2.0;
+            add(ui)
+        },
+    )
+    .inner
+}
+
+/// A dropdown button whose list never scrolls or resizes while it is open.
+fn dropdown(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    text: RichText,
+    width: f32,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    let button = ui.add(
+        egui::Button::new(text)
+            .right_text(RichText::new("⏷").small())
+            .min_size(egui::vec2(width, ui.spacing().interact_size.y)),
+    );
+    egui::Popup::menu(&button)
+        .id(egui::Id::new(id))
+        .width(button.rect.width())
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+        .show(|ui| {
+            ui.set_min_width(button.rect.width());
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            contents(ui);
+        });
 }
 
 fn clock(seconds: i64) -> String {
@@ -576,7 +625,7 @@ impl CompetitorsUi {
         self.pull = Some(pull.id);
         self.scroll_to = Some(index);
         self.player_error = None;
-        self.seek_to(&pull, -PULL_LEAD_MS, autoplay);
+        self.seek_to(&pull, 0, autoplay);
     }
 
     /// Plays `pull` from `offset_ms` into the fight.
@@ -585,7 +634,8 @@ impl CompetitorsUi {
             self.target = None;
             return;
         };
-        let seconds = ((video.seconds as i64 * 1000 + offset_ms).max(0)) as f64 / 1000.0;
+        let seconds =
+            ((video.seconds as i64 * 1000 + STREAM_DELAY_MS + offset_ms).max(0)) as f64 / 1000.0;
         if self.player.is_some() && self.loaded.as_deref() == Some(video.key().as_str()) {
             self.seek = Some(if autoplay {
                 PlaybackCommand::Seek(seconds)
@@ -606,7 +656,9 @@ impl CompetitorsUi {
         let video = self.video_of(pull)?;
         let state = self.player.as_ref()?.playback_state();
         (state.ready && self.loaded.as_deref() == Some(video.key().as_str()))
-            .then(|| ((state.seconds - video.seconds as f64) * 1000.0).round() as i64)
+            .then(|| {
+                ((state.seconds - video.seconds as f64) * 1000.0).round() as i64 - STREAM_DELAY_MS
+            })
             .filter(|ms| *ms >= 0)
     }
 
@@ -746,21 +798,17 @@ impl CompetitorsUi {
                 .iter()
                 .find(|tier| Some(&tier.slug) == self.tier.as_ref())
                 .map_or("Tier", |tier| tier.name.as_str());
-            egui::ComboBox::from_id_salt("competitor-tier")
-                .height(f32::INFINITY)
-                .selected_text(current)
-                .width(220.0)
-                .show_ui(ui, |ui| {
-                    for tier in &overview.tiers {
-                        if ui
-                            .selectable_label(Some(&tier.slug) == self.tier.as_ref(), &tier.name)
-                            .clicked()
-                        {
-                            self.tier = Some(tier.slug.clone());
-                            self.boss = None;
-                        }
+            dropdown(ui, "competitor-tier", RichText::new(current), 220.0, |ui| {
+                for tier in &overview.tiers {
+                    if ui
+                        .selectable_label(Some(&tier.slug) == self.tier.as_ref(), &tier.name)
+                        .clicked()
+                    {
+                        self.tier = Some(tier.slug.clone());
+                        self.boss = None;
                     }
-                });
+                }
+            });
             ui.add_space(8.0);
             for (difficulty, label) in [(HEROIC, "Heroic"), (MYTHIC, "Mythic")] {
                 if crate::stream_widgets::tab(ui, label, self.difficulty == difficulty, 72.0)
@@ -848,7 +896,7 @@ impl CompetitorsUi {
             .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                control_row(ui, CONTROL_ROW, |ui| {
                     ui.label(
                         RichText::new(format!("{boss_name} · Pull {}", index + 1))
                             .strong()
@@ -890,23 +938,19 @@ impl CompetitorsUi {
                                 .map(|video| video.pov.clone())
                                 .unwrap_or_default();
                             let mut picked = None;
-                            egui::ComboBox::from_id_salt("competitor-pov")
-                                .height(f32::INFINITY)
-                                .selected_text(&current)
-                                .width(140.0)
-                                .show_ui(ui, |ui| {
-                                    for video in &pull.videos {
-                                        if ui
-                                            .selectable_label(video.pov == current, &video.pov)
-                                            .clicked()
-                                        {
-                                            picked = Some(video.pov.clone());
-                                        }
+                            dropdown(ui, "competitor-pov", RichText::new(&current), 140.0, |ui| {
+                                for video in &pull.videos {
+                                    if ui
+                                        .selectable_label(video.pov == current, &video.pov)
+                                        .clicked()
+                                    {
+                                        picked = Some(video.pov.clone());
                                     }
-                                });
+                                }
+                            });
                             if let Some(pov) = picked.filter(|pov| *pov != current) {
                                 // The new POV opens at the same moment of the fight.
-                                let at = self.fight_ms().unwrap_or(-PULL_LEAD_MS);
+                                let at = self.fight_ms().unwrap_or(0);
                                 self.pov = Some(pov);
                                 self.player_error = None;
                                 self.seek_to(&pull, at, true);
@@ -941,11 +985,14 @@ impl CompetitorsUi {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new("NOTES").small().strong().color(MUTED));
                 if notes.can_edit {
-                    ui.horizontal(|ui| {
+                    control_row(ui, CONTROL_ROW, |ui| {
+                        let boxed = egui::vec2(0.0, CONTROL_ROW - 2.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.note_time)
                                 .hint_text("1:20")
-                                .desired_width(52.0),
+                                .desired_width(52.0)
+                                .min_size(boxed)
+                                .vertical_align(egui::Align::Center),
                         );
                         if ui
                             .add_enabled(self.fight_ms().is_some(), egui::Button::new("Now"))
@@ -960,7 +1007,9 @@ impl CompetitorsUi {
                             egui::TextEdit::singleline(&mut self.note_text)
                                 .hint_text("Note")
                                 .char_limit(boss_timeline::MAX_NOTE_TEXT)
-                                .desired_width(f32::INFINITY),
+                                .desired_width(f32::INFINITY)
+                                .min_size(boxed)
+                                .vertical_align(egui::Align::Center),
                         );
                         if add.clicked() {
                             let added = boss_timeline::parse_clock(&self.note_time)
@@ -1068,18 +1117,16 @@ impl CompetitorsUi {
                                         .desired_width(140.0)
                                         .char_limit(40),
                                 );
-                                egui::ComboBox::from_id_salt(("competitor-region", index))
-                                    .selected_text(guild.region.to_uppercase())
-                                    .width(60.0)
-                                    .show_ui(ui, |ui| {
-                                        for region in competitors::REGIONS {
-                                            ui.selectable_value(
-                                                &mut guild.region,
-                                                region.to_string(),
-                                                region.to_uppercase(),
-                                            );
-                                        }
-                                    });
+                                let region = RichText::new(guild.region.to_uppercase());
+                                dropdown(ui, ("competitor-region", index), region, 60.0, |ui| {
+                                    for region in competitors::REGIONS {
+                                        ui.selectable_value(
+                                            &mut guild.region,
+                                            region.to_string(),
+                                            region.to_uppercase(),
+                                        );
+                                    }
+                                });
                                 ui.add(
                                     egui::TextEdit::singleline(&mut guild.realm)
                                         .hint_text("Realm")
@@ -1260,54 +1307,71 @@ impl CompetitorsUi {
         };
         let selected_index = self.selected_pull().map(|(index, _)| index);
         let mut jump = None;
+        let mut night_jump = false;
         let both = rows.iter().any(|pull| pull.videos.is_empty())
             && rows.iter().any(|pull| !pull.videos.is_empty());
         if !both {
             self.video_filter = VideoFilter::All;
         }
         let mut filter = self.video_filter;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("PULLS").small().strong().color(MUTED));
-            if both {
-                egui::ComboBox::from_id_salt("competitor-video-filter")
-                    .selected_text(RichText::new(filter.label()).small())
-                    .width(96.0)
-                    .height(f32::INFINITY)
-                    .show_ui(ui, |ui| {
-                        for (choice, label) in VideoFilter::ALL {
-                            ui.selectable_value(&mut filter, choice, label);
-                        }
-                    });
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(kill) = kill {
-                    if ui.small_button("Kill").clicked() {
-                        jump = Some(kill);
-                    }
-                }
-                if let Some(best) = best.filter(|best| Some(*best) != kill && show.progress) {
-                    if ui.small_button("Best").clicked() {
-                        jump = Some(best);
-                    }
-                }
-                if nights.len() > 1 {
-                    let current = selected_index
-                        .and_then(|index| nights.iter().rev().find(|(_, first)| *first <= index))
-                        .map_or_else(|| "Night".to_string(), |(label, _)| label.clone());
-                    egui::ComboBox::from_id_salt("competitor-night")
-                        .height(f32::INFINITY)
-                        .selected_text(RichText::new(current).small())
-                        .width(110.0)
-                        .show_ui(ui, |ui| {
-                            for (label, first) in &nights {
-                                if ui.selectable_label(false, label).clicked() {
-                                    jump = Some(*first);
-                                }
+        // One fixed-height row, every control the same height and centred on it.
+        let row = egui::vec2(ui.available_width(), HEADER_ROW);
+        ui.allocate_ui_with_layout(
+            row,
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(row);
+                ui.spacing_mut().interact_size.y = HEADER_ROW - 2.0;
+                ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
+                ui.label(RichText::new("PULLS").small().strong().color(MUTED));
+                if both {
+                    dropdown(
+                        ui,
+                        "competitor-video-filter",
+                        RichText::new(filter.label()).small(),
+                        96.0,
+                        |ui| {
+                            for (choice, label) in VideoFilter::ALL {
+                                ui.selectable_value(&mut filter, choice, label);
                             }
-                        });
+                        },
+                    );
                 }
-            });
-        });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(kill) = kill {
+                        if ui.button(RichText::new("Kill").small()).clicked() {
+                            jump = Some(kill);
+                        }
+                    }
+                    if let Some(best) = best.filter(|best| Some(*best) != kill && show.progress) {
+                        if ui.button(RichText::new("Best").small()).clicked() {
+                            jump = Some(best);
+                        }
+                    }
+                    if nights.len() > 1 {
+                        let current = selected_index
+                            .and_then(|index| {
+                                nights.iter().rev().find(|(_, first)| *first <= index)
+                            })
+                            .map_or_else(|| "Night".to_string(), |(label, _)| label.clone());
+                        dropdown(
+                            ui,
+                            "competitor-night",
+                            RichText::new(current).small(),
+                            110.0,
+                            |ui| {
+                                for (label, first) in &nights {
+                                    if ui.selectable_label(false, label).clicked() {
+                                        jump = Some(*first);
+                                        night_jump = true;
+                                    }
+                                }
+                            },
+                        );
+                    }
+                });
+            },
+        );
         if filter != self.video_filter {
             self.video_filter = filter;
             self.scroll_to = self.selected_pull().map(|(index, _)| index);
@@ -1316,6 +1380,7 @@ impl CompetitorsUi {
             .filter(|index| self.video_filter.keeps(&rows[*index]))
             .collect();
         ui.add_space(4.0);
+        ui.separator();
         let selected = self.selected_pull().map(|(index, _)| index);
         let mut area = egui::ScrollArea::vertical()
             .id_salt(("competitor-pulls", encounter))
@@ -1324,7 +1389,12 @@ impl CompetitorsUi {
         if let Some(index) = self.scroll_to.take() {
             // Center the chosen pull; rows are fixed height, so 500+ stay cheap.
             let row = visible.partition_point(|shown| *shown < index);
-            let offset = (row as f32 * PULL_ROW - 4.0 * PULL_ROW).max(0.0);
+            let above = if std::mem::take(&mut self.scroll_top) {
+                0.0
+            } else {
+                4.0
+            };
+            let offset = (row as f32 * PULL_ROW - above * PULL_ROW).max(0.0);
             area = area.vertical_scroll_offset(offset);
         }
         let mut clicked = None;
@@ -1400,6 +1470,7 @@ impl CompetitorsUi {
         }
         if let Some(index) = jump.or(clicked) {
             self.select(index, true);
+            self.scroll_top = night_jump;
             if clicked.is_some() {
                 self.scroll_to = None;
             }
@@ -1452,7 +1523,7 @@ mod tests {
         let target = ui.target.as_ref().unwrap();
         assert_eq!(
             (target.video.key().as_str(), target.seconds, target.autoplay),
-            ("youtube/7GfnGVMNexI", 2689.0, false)
+            ("youtube/7GfnGVMNexI", 2694.0, false)
         );
     }
 
@@ -1471,7 +1542,7 @@ mod tests {
         let pull = ui.selected_pull().unwrap().1.clone();
         ui.seek_to(&pull, 80_000, true);
         let target = ui.target.as_ref().unwrap();
-        assert_eq!((target.seconds, target.autoplay), (2769.0, true));
+        assert_eq!((target.seconds, target.autoplay), (2774.0, true));
         // Without a loaded player there is nothing to seek yet; the load uses the target.
         assert!(ui.seek.is_none());
     }
@@ -1529,12 +1600,12 @@ mod tests {
     }
 
     #[test]
-    fn a_pull_opens_at_raider_ios_start_time() {
+    fn a_pull_opens_at_its_start_on_the_stream() {
         let ui = opened();
         // Pull 296 starts 2689 s into the archive; the stream shows it a few seconds later.
         assert_eq!(
             ui.target.as_ref().map(|target| target.seconds),
-            Some(2689.0)
+            Some(2694.0)
         );
     }
 
