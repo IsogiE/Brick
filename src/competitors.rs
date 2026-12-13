@@ -668,6 +668,7 @@ pub fn save_notes(
     let body = json!({
         "revision": notes.revision,
         "notes": notes.notes.iter().map(|note| json!({ "atMs": note.at_ms, "text": note.text })).collect::<Vec<_>>(),
+        "syncs": notes.syncs.iter().map(|(pull, offset)| (pull.to_string(), json!(offset))).collect::<serde_json::Map<_, _>>(),
     });
     let answer = streams::request(Method::PUT, &path, access, Some(body))?;
     serde_json::from_slice(&answer)

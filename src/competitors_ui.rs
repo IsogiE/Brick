@@ -9,6 +9,7 @@ use crate::stream_preferences::Preferences;
 use crate::stream_widgets::{ACCENT, MUTED, TEXT};
 use crate::streams::{self, Provider};
 use eframe::egui::{self, Color32, RichText};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -19,9 +20,6 @@ use std::time::{Duration, Instant};
 /// start; one other archive ran 16 s ahead. A pull opens at its start plus
 /// this delay, and note times count from that same point.
 const STREAM_DELAY_MS: i64 = 5_000;
-
-/// Height of the pull list's header row.
-const HEADER_ROW: f32 = 26.0;
 
 /// Which pulls the pull list shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -34,8 +32,8 @@ enum VideoFilter {
 
 impl VideoFilter {
     const ALL: [(Self, &'static str); 3] = [
-        (Self::All, "All pulls"),
-        (Self::With, "With video"),
+        (Self::All, "All"),
+        (Self::With, "Video"),
         (Self::Without, "No video"),
     ];
 
@@ -46,18 +44,10 @@ impl VideoFilter {
             Self::Without => pull.videos.is_empty(),
         }
     }
-
-    fn label(self) -> &'static str {
-        Self::ALL
-            .iter()
-            .find(|(filter, _)| *filter == self)
-            .map_or("", |(_, label)| label)
-    }
 }
 
 const RAIL_WIDTH: f32 = 340.0;
 const PULL_ROW: f32 = 26.0;
-const BOSS_ROW: f32 = 26.0;
 const KILL: Color32 = Color32::from_rgb(69, 211, 127);
 const LATE: Color32 = Color32::from_rgb(230, 184, 96);
 const ERROR: Color32 = Color32::from_rgb(237, 82, 93);
@@ -111,8 +101,10 @@ pub struct CompetitorsUi {
     /// The POV picked last; pulls without it play their first POV.
     pov: Option<String>,
     video_filter: VideoFilter,
-    /// The next scroll puts the chosen pull at the top (a night's first pull).
-    scroll_top: bool,
+    /// Only pulls that set a new best.
+    bests_only: bool,
+    /// Raid nights folded in the list, by boss and the night's first pull.
+    closed_nights: HashSet<(u64, usize)>,
     // Officers' setup panel: open while `setup_open`, edited in `setup`.
     setup_open: bool,
     setup: Option<Setup>,
@@ -152,7 +144,8 @@ impl Default for CompetitorsUi {
             notice: None,
             pov: None,
             video_filter: VideoFilter::All,
-            scroll_top: false,
+            bests_only: false,
+            closed_nights: HashSet::new(),
             setup_open: false,
             setup: None,
             setup_work: None,
@@ -276,17 +269,33 @@ fn day(start_ms: i64) -> String {
 /// from other regions raid across midnight here.
 const NIGHT_GAP_MS: i64 = 3 * 3600 * 1000;
 
-/// The first pull of each raid night, labelled by its start.
-fn nights(pulls: &[Pull]) -> Vec<(String, usize)> {
-    let mut nights = Vec::new();
+/// One raid night: its first and last pull, its day and start time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Night {
+    first: usize,
+    last: usize,
+    day: String,
+    start: String,
+}
+
+/// The raid nights of a boss's pulls, oldest first.
+fn nights(pulls: &[Pull]) -> Vec<Night> {
+    let mut nights: Vec<Night> = Vec::new();
     for (index, pull) in pulls.iter().enumerate() {
         let new = index == 0 || pull.start_ms - pulls[index - 1].end_ms > NIGHT_GAP_MS;
         if new {
-            let label = crate::stream_time::pull_start_time(pull.start_ms)
+            let start = crate::stream_time::pull_start_time(pull.start_ms)
                 .map_or_else(String::new, |(at, _)| {
-                    format!("{} {:02}:{:02}", day(pull.start_ms), at.hour(), at.minute())
+                    format!("{:02}:{:02}", at.hour(), at.minute())
                 });
-            nights.push((label, index));
+            nights.push(Night {
+                first: index,
+                last: index,
+                day: day(pull.start_ms),
+                start,
+            });
+        } else if let Some(night) = nights.last_mut() {
+            night.last = index;
         }
     }
     nights
@@ -354,7 +363,8 @@ impl CompetitorsUi {
     /// The next pull the list shows, before (`-1`) or after (`1`) `index`.
     fn step(&self, index: usize, direction: isize) -> Option<usize> {
         let (_, boss) = self.selection()?;
-        let keeps = |i: &usize| self.video_filter.keeps(&boss.pulls[*i]);
+        let bests = new_bests(&boss.pulls);
+        let keeps = |i: &usize| self.keeps(&boss.pulls, &bests, *i);
         if direction < 0 {
             (0..index).rev().find(keeps)
         } else {
@@ -512,10 +522,27 @@ impl CompetitorsUi {
                 self.notes_work = None;
                 match result {
                     Ok(notes) if Some(&key) == self.notes_key().as_ref() => {
-                        // A read never replaces an officer's unsaved edit.
-                        if saving || self.notes_save.is_none() {
+                        let pull = self.selected_pull().map(|(_, pull)| pull.clone());
+                        let before = pull.as_ref().map(|pull| self.sync_ms(pull.id));
+                        if let Some(queued) = self.notes_save.as_mut().filter(|_| saving) {
+                            // Edits made while this save ran go out next, on
+                            // top of what it saved.
+                            queued.revision = notes.revision;
+                            if let Some((_, shown, read)) = &mut self.notes {
+                                shown.revision = notes.revision;
+                                *read = now;
+                            }
+                        } else if saving || self.notes_save.is_none() {
+                            // A read never replaces an officer's unsaved edit.
                             self.notes = Some((key, notes, now));
                             self.notes_error = None;
+                        }
+                        if let Some(pull) = pull {
+                            if before != Some(self.sync_ms(pull.id)) && self.target.is_some() {
+                                let at = self.fight_ms().unwrap_or(0);
+                                let autoplay = self.target.as_ref().is_some_and(|t| t.autoplay);
+                                self.seek_to(&pull, at, autoplay);
+                            }
                         }
                     }
                     Ok(_) => {}
@@ -641,8 +668,8 @@ impl CompetitorsUi {
             self.target = None;
             return;
         };
-        let seconds =
-            ((video.seconds as i64 * 1000 + STREAM_DELAY_MS + offset_ms).max(0)) as f64 / 1000.0;
+        let start = video.seconds as i64 * 1000 + STREAM_DELAY_MS + self.sync_ms(pull.id);
+        let seconds = ((start + offset_ms).max(0)) as f64 / 1000.0;
         if self.player.is_some() && self.loaded.as_deref() == Some(video.key().as_str()) {
             self.seek = Some(if autoplay {
                 PlaybackCommand::Seek(seconds)
@@ -662,11 +689,36 @@ impl CompetitorsUi {
         let (_, pull) = self.selected_pull()?;
         let video = self.video_of(pull)?;
         let state = self.player.as_ref()?.playback_state();
+        let start = video.seconds as i64 * 1000 + STREAM_DELAY_MS + self.sync_ms(pull.id);
         (state.ready && self.loaded.as_deref() == Some(video.key().as_str()))
-            .then(|| {
-                ((state.seconds - video.seconds as f64) * 1000.0).round() as i64 - STREAM_DELAY_MS
-            })
+            .then(|| (state.seconds * 1000.0).round() as i64 - start)
             .filter(|ms| *ms >= 0)
+    }
+
+    /// An officer's video nudge for one pull, on top of the usual delay.
+    fn sync_ms(&self, pull: u64) -> i64 {
+        self.notes
+            .as_ref()
+            .and_then(|(_, notes, _)| notes.syncs.get(&pull).copied())
+            .unwrap_or(0)
+    }
+
+    /// Moves one pull's video by `change_ms` and keeps playing the same moment.
+    fn nudge(&mut self, pull: &Pull, change_ms: i64) {
+        let Some((_, notes, _)) = &self.notes else {
+            return;
+        };
+        let mut next = notes.clone();
+        let offset = (self.sync_ms(pull.id) + change_ms)
+            .clamp(-boss_timeline::MAX_SYNC_MS, boss_timeline::MAX_SYNC_MS);
+        if offset == 0 {
+            next.syncs.remove(&pull.id);
+        } else {
+            next.syncs.insert(pull.id, offset);
+        }
+        let at = self.fight_ms().unwrap_or(0);
+        self.store_notes(next);
+        self.seek_to(pull, at, true);
     }
 
     pub fn update_player(
@@ -1002,6 +1054,36 @@ impl CompetitorsUi {
                         {
                             self.select(previous.unwrap_or(index), true);
                         }
+                        let officer = self
+                            .notes
+                            .as_ref()
+                            .is_some_and(|(_, notes, _)| notes.can_edit);
+                        if officer && !pull.videos.is_empty() {
+                            ui.add_space(4.0);
+                            divider(ui, 20.0);
+                            ui.add_space(4.0);
+                            let offset = self.sync_ms(pull.id) / 1000;
+                            if ui.button("+").on_hover_text("Video 1 s later").clicked() {
+                                self.nudge(&pull, 1000);
+                            }
+                            let text = match offset {
+                                0 => "0s".to_string(),
+                                o if o > 0 => format!("+{o}s"),
+                                o => format!("−{}s", -o),
+                            };
+                            ui.add_sized(
+                                egui::vec2(40.0, CONTROL_ROW - 2.0),
+                                egui::Label::new(RichText::new(text).color(if offset == 0 {
+                                    TEXT
+                                } else {
+                                    LATE
+                                })),
+                            );
+                            if ui.button("−").on_hover_text("Video 1 s earlier").clicked() {
+                                self.nudge(&pull, -1000);
+                            }
+                            ui.label(RichText::new("Video sync").small().color(MUTED));
+                        }
                     });
                 });
             });
@@ -1299,228 +1381,526 @@ impl CompetitorsUi {
                 )
             })
             .collect();
-        ui.label(RichText::new("BOSSES").small().strong().color(MUTED));
-        ui.add_space(4.0);
-        let mut chosen = None;
-        for (encounter, name, count, kill) in &bosses {
-            let selected = self.boss == Some(*encounter);
-            let response = egui::Frame::new()
-                .fill(if selected {
-                    Color32::from_rgb(42, 46, 55)
-                } else {
-                    Color32::TRANSPARENT
-                })
-                .corner_radius(4.0)
-                .inner_margin(egui::Margin::symmetric(8, 3))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.set_min_height(BOSS_ROW - 6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(name).color(if *count == 0 { MUTED } else { TEXT }));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some(kill) = kill {
-                                ui.label(RichText::new(kill).small().color(KILL));
-                            }
-                            ui.label(RichText::new(format!("{count} pulls")).small().color(MUTED));
-                        });
-                    });
-                })
-                .response
-                .interact(egui::Sense::click());
-            if response.clicked() && *count > 0 {
-                chosen = Some(*encounter);
-            }
-        }
-        if let Some(encounter) = chosen {
-            if self.boss != Some(encounter) {
-                self.boss = Some(encounter);
-                self.open_boss_default();
-            }
-        }
-        ui.add_space(10.0);
         let Some((_, boss)) = self.selection() else {
             return;
         };
         let rows: Vec<Pull> = boss.pulls.clone();
-        let encounter = boss.encounter;
-        let best = boss.best();
-        let kill = boss.killed().map(|_| rows.len() - 1);
+        let (encounter, boss_name) = (boss.encounter, boss.name.clone());
+        let kill = boss.killed().map(|kill| day(kill.start_ms));
+        let best = boss.best().map(|index| rows[index].progress());
         let show = self.show();
+        let bests = new_bests(&rows);
         let nights = if show.nights {
             nights(&rows)
         } else {
-            Vec::new()
+            vec![Night {
+                first: 0,
+                last: rows.len().saturating_sub(1),
+                day: String::new(),
+                start: String::new(),
+            }]
         };
-        let selected_index = self.selected_pull().map(|(index, _)| index);
+        let selected = self.selected_pull().map(|(index, _)| index);
+        let mut chosen_boss = None;
         let mut jump = None;
-        let mut night_jump = false;
+
+        // The boss card: a boss picker, the boss's result and its progress.
+        egui::Frame::new()
+            .fill(PANEL)
+            .corner_radius(5.0)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                control_row(ui, CONTROL_ROW, |ui| {
+                    dropdown(
+                        ui,
+                        "competitor-boss",
+                        RichText::new(&boss_name).strong().color(TEXT),
+                        170.0,
+                        |ui| {
+                            for (id, name, count, killed) in &bosses {
+                                let text = match killed {
+                                    Some(day) => format!("{name}   {count} pulls · {day}"),
+                                    None => format!("{name}   {count} pulls"),
+                                };
+                                let label = ui.add_enabled(
+                                    *count > 0,
+                                    egui::Button::selectable(*id == encounter, text),
+                                );
+                                if label.clicked() {
+                                    chosen_boss = Some(*id);
+                                }
+                            }
+                        },
+                    );
+                    ui.label(RichText::new(format!("{} pulls", rows.len())).color(MUTED));
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| match (&kill, &best) {
+                            (Some(day), _) => {
+                                ui.label(
+                                    RichText::new(format!("Killed {day}")).strong().color(KILL),
+                                );
+                            }
+                            (None, Some(best)) if show.progress => {
+                                ui.label(
+                                    RichText::new(format!("Best {best}")).strong().color(LATE),
+                                );
+                            }
+                            _ => {}
+                        },
+                    );
+                });
+                if show.progress && rows.len() > 1 {
+                    ui.add_space(6.0);
+                    if let Some(index) = progress_chart(ui, &rows, &nights, selected) {
+                        jump = Some(index);
+                    }
+                }
+            });
+        if let Some(id) = chosen_boss.filter(|id| *id != encounter) {
+            self.boss = Some(id);
+            self.open_boss_default();
+            return;
+        }
+        ui.add_space(8.0);
+
+        // Filters: video, and only the pulls that set a new best.
         let both = rows.iter().any(|pull| pull.videos.is_empty())
             && rows.iter().any(|pull| !pull.videos.is_empty());
         if !both {
             self.video_filter = VideoFilter::All;
         }
-        let mut filter = self.video_filter;
-        // One fixed-height row, every control the same height and centred on it.
-        let row = egui::vec2(ui.available_width(), HEADER_ROW);
-        ui.allocate_ui_with_layout(
-            row,
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.set_min_size(row);
-                ui.spacing_mut().interact_size.y = HEADER_ROW - 2.0;
-                ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
-                ui.label(RichText::new("PULLS").small().strong().color(MUTED));
-                if both {
-                    dropdown(
-                        ui,
-                        "competitor-video-filter",
-                        RichText::new(filter.label()).small(),
-                        96.0,
-                        |ui| {
-                            for (choice, label) in VideoFilter::ALL {
-                                ui.selectable_value(&mut filter, choice, label);
+        if !show.progress {
+            self.bests_only = false;
+        }
+        let (mut filter, mut bests_only) = (self.video_filter, self.bests_only);
+        control_row(ui, CONTROL_ROW, |ui| {
+            if both {
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .corner_radius(5.0)
+                    .inner_margin(egui::Margin::same(2))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.spacing_mut().interact_size.y = CONTROL_ROW - 6.0;
+                        for (choice, label) in VideoFilter::ALL {
+                            let count = rows.iter().filter(|pull| choice.keeps(pull)).count();
+                            let text = RichText::new(format!("{label} {count}")).small();
+                            if ui
+                                .add(egui::Button::selectable(filter == choice, text))
+                                .clicked()
+                            {
+                                filter = choice;
                             }
-                        },
-                    );
-                }
+                        }
+                    });
+            }
+            if show.progress {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(kill) = kill {
-                        if ui.button(RichText::new("Kill").small()).clicked() {
-                            jump = Some(kill);
-                        }
-                    }
-                    if let Some(best) = best.filter(|best| Some(*best) != kill && show.progress) {
-                        if ui.button(RichText::new("Best").small()).clicked() {
-                            jump = Some(best);
-                        }
-                    }
-                    if nights.len() > 1 {
-                        let current = selected_index
-                            .and_then(|index| {
-                                nights.iter().rev().find(|(_, first)| *first <= index)
-                            })
-                            .map_or_else(|| "Night".to_string(), |(label, _)| label.clone());
-                        dropdown(
-                            ui,
-                            "competitor-night",
-                            RichText::new(current).small(),
-                            110.0,
-                            |ui| {
-                                for (label, first) in &nights {
-                                    if ui.selectable_label(false, label).clicked() {
-                                        jump = Some(*first);
-                                        night_jump = true;
-                                    }
-                                }
-                            },
-                        );
+                    let text = RichText::new("★ New bests").small().color(if bests_only {
+                        LATE
+                    } else {
+                        TEXT
+                    });
+                    if ui.add(egui::Button::selectable(bests_only, text)).clicked() {
+                        bests_only = !bests_only;
                     }
                 });
-            },
-        );
-        if filter != self.video_filter {
+            }
+        });
+        if (filter, bests_only) != (self.video_filter, self.bests_only) {
             self.video_filter = filter;
-            self.scroll_to = self.selected_pull().map(|(index, _)| index);
+            self.bests_only = bests_only;
+            self.scroll_to = selected;
         }
-        let visible: Vec<usize> = (0..rows.len())
-            .filter(|index| self.video_filter.keeps(&rows[*index]))
-            .collect();
-        ui.add_space(4.0);
-        ui.separator();
+        if let Some(index) = jump {
+            if !self.keeps(&rows, &bests, index) {
+                // A jump to a pull the filters hide shows every pull again.
+                self.video_filter = VideoFilter::All;
+                self.bests_only = false;
+            }
+            self.closed_nights
+                .remove(&(encounter, night_of(&nights, index)));
+            self.select(index, true);
+        }
+        ui.add_space(6.0);
+
+        // Newest first, one section per raid night.
+        let mut entries = Vec::new();
+        for (number, night) in nights.iter().enumerate().rev() {
+            let shown: Vec<usize> = (night.first..=night.last)
+                .rev()
+                .filter(|index| self.keeps(&rows, &bests, *index))
+                .collect();
+            let filtered = self.video_filter != VideoFilter::All || self.bests_only;
+            if shown.is_empty() && filtered {
+                continue;
+            }
+            if show.nights {
+                entries.push(Entry::Night(number, shown.len()));
+            }
+            if !self.closed_nights.contains(&(encounter, night.first)) {
+                entries.extend(shown.into_iter().map(Entry::Pull));
+            }
+        }
         let selected = self.selected_pull().map(|(index, _)| index);
         let mut area = egui::ScrollArea::vertical()
             .id_salt(("competitor-pulls", encounter))
             .auto_shrink([false, false])
             .max_height(ui.available_height().max(120.0));
         if let Some(index) = self.scroll_to.take() {
-            // Center the chosen pull; rows are fixed height, so 500+ stay cheap.
-            let row = visible.partition_point(|shown| *shown < index);
-            let above = if std::mem::take(&mut self.scroll_top) {
-                0.0
-            } else {
-                4.0
-            };
-            let offset = (row as f32 * PULL_ROW - above * PULL_ROW).max(0.0);
-            area = area.vertical_scroll_offset(offset);
+            // Rows are fixed height, so 500+ pulls stay cheap; keep a few above.
+            if let Some(row) = entries
+                .iter()
+                .position(|entry| *entry == Entry::Pull(index))
+            {
+                let offset = (row as f32 - 4.0).max(0.0) * PULL_ROW;
+                area = area.vertical_scroll_offset(offset);
+            }
         }
         let mut clicked = None;
-        area.show_rows(ui, PULL_ROW, visible.len(), |ui, range| {
-            for index in range.map(|row| visible[row]) {
-                let pull = &rows[index];
-                let on = selected == Some(index);
-                let (rect, response) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), PULL_ROW),
-                    egui::Sense::click(),
-                );
-                let painter = ui.painter();
-                if on {
-                    painter.rect_filled(rect, 3.0, SELECTED);
-                    painter.rect_filled(
-                        egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
-                        1.0,
-                        ACCENT,
-                    );
-                } else if response.hovered() {
-                    painter.rect_filled(rect, 3.0, Color32::from_rgb(38, 42, 50));
-                }
-                let y = rect.center().y;
-                let font = egui::FontId::proportional(13.0);
-                painter.text(
-                    egui::pos2(rect.left() + 10.0, y),
-                    egui::Align2::LEFT_CENTER,
-                    format!("#{}", index + 1),
-                    font.clone(),
-                    MUTED,
-                );
-                if show.progress || pull.kill {
-                    painter.text(
-                        egui::pos2(rect.left() + 58.0, y),
-                        egui::Align2::LEFT_CENTER,
-                        pull.progress(),
-                        font.clone(),
-                        pull_color(pull),
-                    );
-                }
-                if show.duration {
-                    painter.text(
-                        egui::pos2(rect.right() - 70.0, y),
-                        egui::Align2::RIGHT_CENTER,
-                        clock(pull.duration_seconds()),
-                        font.clone(),
-                        TEXT,
-                    );
-                }
-                if show.time {
-                    let time = crate::stream_time::pull_start_time(pull.start_ms)
-                        .map(|(at, _)| format!("{:02}:{:02}", at.hour(), at.minute()))
-                        .unwrap_or_default();
-                    painter.text(
-                        egui::pos2(rect.right() - 8.0, y),
-                        egui::Align2::RIGHT_CENTER,
-                        time,
-                        font,
-                        MUTED,
-                    );
-                }
-                if pull.videos.is_empty() {
-                    response.clone().on_hover_text("No video");
-                }
-                if response.clicked() {
-                    clicked = Some(index);
-                }
+        let mut toggled = None;
+        egui::Frame::new()
+            .fill(PANEL)
+            .corner_radius(5.0)
+            .show(ui, |ui| {
+                area.show_rows(ui, PULL_ROW, entries.len(), |ui, range| {
+                    for entry in &entries[range] {
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), PULL_ROW),
+                            egui::Sense::click(),
+                        );
+                        match *entry {
+                            Entry::Night(number, count) => {
+                                let night = &nights[number];
+                                let open = !self.closed_nights.contains(&(encounter, night.first));
+                                let best = night_best(&rows[night.first..=night.last]);
+                                draw_night(ui, rect, &response, night, open, count, best, show);
+                                if response.clicked() {
+                                    toggled = Some(night.first);
+                                }
+                            }
+                            Entry::Pull(index) => {
+                                let on = selected == Some(index);
+                                draw_pull_row(
+                                    ui,
+                                    rect,
+                                    &response,
+                                    index,
+                                    &rows[index],
+                                    bests[index],
+                                    on,
+                                    show,
+                                );
+                                if response.clicked() {
+                                    clicked = Some(index);
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+        if let Some(first) = toggled {
+            if !self.closed_nights.remove(&(encounter, first)) {
+                self.closed_nights.insert((encounter, first));
             }
-        });
-        if jump.is_some_and(|index| !self.video_filter.keeps(&rows[index])) {
-            // A jump to a pull the filter hides shows every pull again.
-            self.video_filter = VideoFilter::All;
         }
-        if let Some(index) = jump.or(clicked) {
+        if let Some(index) = clicked {
             self.select(index, true);
-            self.scroll_top = night_jump;
-            if clicked.is_some() {
-                self.scroll_to = None;
-            }
+            self.scroll_to = None;
         }
+    }
+
+    /// Whether the list's filters show pull `index`.
+    fn keeps(&self, rows: &[Pull], bests: &[bool], index: usize) -> bool {
+        self.video_filter.keeps(&rows[index]) && (!self.bests_only || bests[index])
+    }
+}
+
+/// The rail's panels.
+const PANEL: Color32 = Color32::from_rgb(29, 32, 38);
+const NIGHT_ROW: Color32 = Color32::from_rgb(35, 39, 47);
+const BAR: Color32 = Color32::from_rgb(42, 46, 55);
+const BAR_FILL: Color32 = Color32::from_rgb(92, 101, 116);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Entry {
+    /// A raid night's header, with how many of its pulls the filters show.
+    Night(usize, usize),
+    Pull(usize),
+}
+
+/// Pulls that took the boss lower than any pull before them.
+fn new_bests(pulls: &[Pull]) -> Vec<bool> {
+    let mut best = f64::INFINITY;
+    pulls
+        .iter()
+        .map(|pull| {
+            let left = if pull.kill {
+                0.0
+            } else {
+                pull.percent.unwrap_or(f64::INFINITY)
+            };
+            let new = left < best;
+            best = best.min(left);
+            new
+        })
+        .collect()
+}
+
+/// The night's lowest result, as the list shows it.
+fn night_best(pulls: &[Pull]) -> Option<&Pull> {
+    pulls.iter().find(|pull| pull.kill).or_else(|| {
+        pulls
+            .iter()
+            .filter(|pull| pull.percent.is_some())
+            .min_by(|a, b| {
+                a.percent
+                    .unwrap_or(100.0)
+                    .total_cmp(&b.percent.unwrap_or(100.0))
+            })
+    })
+}
+
+fn night_of(nights: &[Night], index: usize) -> usize {
+    nights
+        .iter()
+        .rev()
+        .find(|night| night.first <= index)
+        .map_or(0, |night| night.first)
+}
+
+/// Every pull's result as a dot, the best so far as a line, nights split by
+/// faint lines. A click picks the nearest pull.
+fn progress_chart(
+    ui: &mut egui::Ui,
+    rows: &[Pull],
+    nights: &[Night],
+    selected: Option<usize>,
+) -> Option<usize> {
+    let size = egui::vec2(ui.available_width(), 56.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let inner = rect.shrink(4.0);
+    let step = inner.width() / (rows.len() - 1) as f32;
+    let x = |index: usize| inner.left() + index as f32 * step;
+    let y = |left: f64| inner.top() + (left.clamp(0.0, 100.0) / 100.0) as f32 * inner.height();
+    let painter = ui.painter_at(rect);
+    let faint = egui::Stroke::new(1.0_f32, Color32::from_rgb(47, 52, 61));
+    for night in nights.iter().skip(1) {
+        painter.vline(x(night.first) - step / 2.0, rect.y_range(), faint);
+    }
+    let mut best = f64::INFINITY;
+    let mut line = Vec::new();
+    for (index, pull) in rows.iter().enumerate() {
+        let left = if pull.kill { Some(0.0) } else { pull.percent };
+        let Some(left) = left else {
+            continue;
+        };
+        let color = if pull.kill { KILL } else { BAR_FILL };
+        painter.circle_filled(egui::pos2(x(index), y(left)), 1.3, color);
+        best = best.min(left);
+        line.push(egui::pos2(x(index), y(best)));
+    }
+    painter.add(egui::Shape::line(line, egui::Stroke::new(1.5_f32, LATE)));
+    if let Some(index) = selected {
+        painter.vline(x(index), rect.y_range(), egui::Stroke::new(1.0_f32, ACCENT));
+    }
+    let pick = |pos: egui::Pos2| {
+        (((pos.x - inner.left()) / step).round().max(0.0) as usize).min(rows.len() - 1)
+    };
+    if let Some(pos) = response.hover_pos() {
+        let index = pick(pos);
+        response
+            .clone()
+            .on_hover_text(format!("Pull {} · {}", index + 1, rows[index].progress()));
+    }
+    response
+        .clicked()
+        .then(|| response.interact_pointer_pos())
+        .flatten()
+        .map(pick)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_night(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    response: &egui::Response,
+    night: &Night,
+    open: bool,
+    count: usize,
+    best: Option<&Pull>,
+    show: Show,
+) {
+    let painter = ui.painter();
+    let fill = if response.hovered() {
+        Color32::from_rgb(42, 46, 55)
+    } else {
+        NIGHT_ROW
+    };
+    painter.rect_filled(rect, 0.0, fill);
+    let y = rect.center().y;
+    let font = egui::FontId::proportional(12.5);
+    // A small triangle: down while open, right while folded.
+    let c = egui::pos2(rect.left() + 14.0, y);
+    let points = if open {
+        vec![
+            c + egui::vec2(-4.0, -2.0),
+            c + egui::vec2(4.0, -2.0),
+            c + egui::vec2(0.0, 3.0),
+        ]
+    } else {
+        vec![
+            c + egui::vec2(-2.0, -4.0),
+            c + egui::vec2(3.0, 0.0),
+            c + egui::vec2(-2.0, 4.0),
+        ]
+    };
+    painter.add(egui::Shape::convex_polygon(
+        points,
+        MUTED,
+        egui::Stroke::NONE,
+    ));
+    let day = painter.text(
+        egui::pos2(rect.left() + 26.0, y),
+        egui::Align2::LEFT_CENTER,
+        &night.day,
+        egui::FontId::proportional(13.0),
+        TEXT,
+    );
+    painter.text(
+        egui::pos2(day.right() + 8.0, y),
+        egui::Align2::LEFT_CENTER,
+        &night.start,
+        font.clone(),
+        MUTED,
+    );
+    if let Some(best) = best.filter(|_| show.progress) {
+        painter.text(
+            egui::pos2(rect.right() - 10.0, y),
+            egui::Align2::RIGHT_CENTER,
+            best.progress(),
+            font.clone(),
+            if best.kill { KILL } else { LATE },
+        );
+    }
+    painter.text(
+        egui::pos2(rect.right() - 86.0, y),
+        egui::Align2::RIGHT_CENTER,
+        if count == 1 {
+            "1 pull".to_string()
+        } else {
+            format!("{count} pulls")
+        },
+        font,
+        MUTED,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pull_row(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    response: &egui::Response,
+    index: usize,
+    pull: &Pull,
+    new_best: bool,
+    on: bool,
+    show: Show,
+) {
+    let painter = ui.painter();
+    if on {
+        painter.rect_filled(rect, 0.0, SELECTED);
+        painter.rect_filled(
+            egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+            0.0,
+            ACCENT,
+        );
+    } else if response.hovered() {
+        painter.rect_filled(rect, 0.0, Color32::from_rgb(38, 42, 50));
+    }
+    // Pulls without video stay listed, dimmed.
+    let dim = |color: Color32| {
+        if pull.videos.is_empty() {
+            color.gamma_multiply(0.55)
+        } else {
+            color
+        }
+    };
+    let y = rect.center().y;
+    let font = egui::FontId::proportional(13.0);
+    painter.text(
+        egui::pos2(rect.left() + 10.0, y),
+        egui::Align2::LEFT_CENTER,
+        format!("#{}", index + 1),
+        font.clone(),
+        dim(MUTED),
+    );
+    if show.progress || pull.kill {
+        if new_best && show.progress {
+            painter.text(
+                egui::pos2(rect.left() + 56.0, y),
+                egui::Align2::CENTER_CENTER,
+                "★",
+                egui::FontId::proportional(11.0),
+                dim(LATE),
+            );
+        }
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 68.0, y - 3.0),
+            egui::pos2(rect.right() - 160.0, y + 3.0),
+        );
+        if show.progress && bar.width() > 20.0 {
+            let done = if pull.kill {
+                1.0
+            } else {
+                pull.percent
+                    .map_or(0.0, |left| (1.0 - left / 100.0).clamp(0.0, 1.0)) as f32
+            };
+            painter.rect_filled(bar, 3.0, BAR);
+            let fill =
+                egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * done, bar.height()));
+            let color = if pull.kill {
+                KILL
+            } else if new_best {
+                LATE
+            } else {
+                BAR_FILL
+            };
+            painter.rect_filled(fill, 3.0, dim(color));
+        }
+        painter.text(
+            egui::pos2(rect.right() - 98.0, y),
+            egui::Align2::RIGHT_CENTER,
+            pull.progress(),
+            font.clone(),
+            dim(pull_color(pull)),
+        );
+    }
+    if show.duration {
+        painter.text(
+            egui::pos2(rect.right() - 54.0, y),
+            egui::Align2::RIGHT_CENTER,
+            clock(pull.duration_seconds()),
+            font.clone(),
+            dim(TEXT),
+        );
+    }
+    if show.time {
+        let time = crate::stream_time::pull_start_time(pull.start_ms)
+            .map(|(at, _)| format!("{:02}:{:02}", at.hour(), at.minute()))
+            .unwrap_or_default();
+        painter.text(
+            egui::pos2(rect.right() - 10.0, y),
+            egui::Align2::RIGHT_CENTER,
+            time,
+            font,
+            dim(MUTED),
+        );
+    }
+    if pull.videos.is_empty() {
+        response.clone().on_hover_text("No video");
     }
 }
 
@@ -1661,11 +2041,93 @@ mod tests {
         let nights = nights(&pulls.bosses[1].pulls);
         // 06:39 and 06:42 UTC end one night; 17:25 UTC starts the next, the same local day.
         assert_eq!(
-            nights.iter().map(|(_, first)| *first).collect::<Vec<_>>(),
-            [0, 2]
+            nights
+                .iter()
+                .map(|night| (night.first, night.last))
+                .collect::<Vec<_>>(),
+            [(0, 1), (2, 2)]
         );
-        assert_eq!(nights[0].0, "Thu 3 Sep 08:39");
-        assert_eq!(nights[1].0, "Thu 3 Sep 19:25");
+        assert_eq!(
+            (nights[0].day.as_str(), nights[0].start.as_str()),
+            ("Thu 3 Sep", "08:39")
+        );
+        assert_eq!(
+            (nights[1].day.as_str(), nights[1].start.as_str()),
+            ("Thu 3 Sep", "19:25")
+        );
         assert_eq!(when(1_788_460_943_743), "Thu 3 Sep, 20:42 CEST");
+    }
+
+    fn notes(can_edit: bool) -> BossNotes {
+        BossNotes {
+            encounter: 3492,
+            difficulty: MYTHIC,
+            revision: 3,
+            notes: Vec::new(),
+            can_edit,
+            syncs: Default::default(),
+        }
+    }
+
+    #[test]
+    fn new_bests_are_the_pulls_that_went_lower_than_all_before() {
+        let pulls = pulls();
+        // 85.42%, then 32.35%, then 81% (not a new best).
+        assert_eq!(new_bests(&pulls.bosses[1].pulls), [true, true, false]);
+        let night = &pulls.bosses[1].pulls[..2];
+        assert_eq!(night_best(night).map(|pull| pull.id), Some(3));
+    }
+
+    #[test]
+    fn the_new_bests_filter_steps_over_other_pulls() {
+        let mut ui = opened();
+        ui.bests_only = true;
+        assert_eq!(ui.step(0, 1), Some(1));
+        assert_eq!(ui.step(1, 1), None);
+    }
+
+    #[test]
+    fn an_officers_video_sync_moves_the_pull_and_keeps_note_times() {
+        let mut ui = opened();
+        let key = ui.notes_key().unwrap();
+        ui.notes = Some((key, notes(true), Instant::now()));
+        let pull = ui.selected_pull().unwrap().1.clone();
+        ui.nudge(&pull, 1000);
+        ui.nudge(&pull, 1000);
+        ui.nudge(&pull, 1000);
+        // 2689 s into the archive, 5 s usual delay, nudged 3 s later.
+        assert_eq!(
+            ui.target.as_ref().map(|target| target.seconds),
+            Some(2697.0)
+        );
+        assert_eq!(ui.notes_save.as_ref().unwrap().syncs.get(&4), Some(&3000));
+        // A note 80 s into the fight plays 80 s after the nudged start.
+        ui.seek_to(&pull, 80_000, true);
+        assert_eq!(
+            ui.target.as_ref().map(|target| target.seconds),
+            Some(2777.0)
+        );
+        ui.nudge(&pull, -3000);
+        assert!(ui.notes_save.as_ref().unwrap().syncs.is_empty());
+        // Other pulls keep the usual delay.
+        assert_eq!(ui.sync_ms(2), 0);
+    }
+
+    #[test]
+    fn a_sync_saved_by_the_server_reads_back() {
+        let body = json!({
+            "encounter": 3492, "difficulty": 5, "revision": 2, "notes": [],
+            "syncs": { "4": 3000, "9": -2000 }, "canEdit": true,
+        });
+        let notes = BossNotes::parse(&body).unwrap();
+        assert_eq!(
+            notes.syncs.into_iter().collect::<Vec<_>>(),
+            [(4, 3000), (9, -2000)]
+        );
+        // Our own boss notes have none.
+        let own = json!({ "encounter": 3492, "difficulty": 5, "revision": 2, "notes": [] });
+        assert!(BossNotes::parse(&own).unwrap().syncs.is_empty());
+        let wrong = json!({ "encounter": 3492, "difficulty": 5, "revision": 2, "notes": [], "syncs": { "4": 600_001 } });
+        assert!(BossNotes::parse(&wrong).is_none());
     }
 }
