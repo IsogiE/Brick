@@ -1592,20 +1592,16 @@ impl BrickApp {
         }
 
         let clients = self.view.settings.clients.clone();
+        // Every folder row stays visible: the Home tab already scrolls as a
+        // whole, so a nested scroll box here only hid rows.
         panel_frame().show(ui, |ui| {
-            let max_height = (ui.available_height() - 132.0).clamp(96.0, 180.0);
-            egui::ScrollArea::vertical()
-                .id_salt("wow-installs")
-                .auto_shrink([false, true])
-                .max_height(max_height)
-                .show(ui, |ui| {
-                    for (index, client) in clients.iter().enumerate() {
-                        if index > 0 {
-                            ui.separator();
-                        }
-                        self.draw_install_row(ui, client);
-                    }
-                });
+            ui.set_width(ui.available_width());
+            for (index, client) in clients.iter().enumerate() {
+                if index > 0 {
+                    ui.separator();
+                }
+                self.draw_install_row(ui, client);
+            }
         });
     }
 
