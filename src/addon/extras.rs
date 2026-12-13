@@ -182,6 +182,22 @@ pub const CATALOG: &[ExtraAddon] = &[
         replaces: None,
         toc_version: false,
     },
+    ExtraAddon {
+        id: "art-media",
+        group: Group::Media,
+        name: "Advance Raid Tools Media",
+        author: "Isogi",
+        project_url: "https://github.com/IsogiE/AdvanceRaidTools_Media",
+        folder: "AdvanceRaidTools_Media",
+        folder_prefix: None,
+        source: Source::GitHubRelease {
+            repo: "IsogiE/AdvanceRaidTools_Media",
+        },
+        requires: &[],
+        default_enabled: true,
+        replaces: None,
+        toc_version: true,
+    },
 ];
 
 pub fn find(id: &str) -> Option<&'static ExtraAddon> {
@@ -1015,6 +1031,7 @@ mod tests {
         }
         assert_eq!(find("advancewigs").unwrap().group, Group::BossMods);
         assert_eq!(find("weakauras-sharedmedia").unwrap().group, Group::Media);
+        assert_eq!(find("art-media").unwrap().group, Group::Media);
         assert!(find("bigwigs").is_none());
         for id in ["buggrabber", "bugsack", "addon-profiler"] {
             assert_eq!(find(id).unwrap().group, Group::Troubleshooting);

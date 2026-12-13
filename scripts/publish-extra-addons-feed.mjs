@@ -36,7 +36,8 @@ export const catalog = [
   {
     id: 'weakauras-sharedmedia', source: 'github-release', repo: 'WeakAuras/WeakAuras_SharedMedia',
     folder: 'WeakAuras_SharedMedia', tocVersion: false
-  }
+  },
+  { id: 'art-media', source: 'github-release', repo: 'IsogiE/AdvanceRaidTools_Media', folder: 'AdvanceRaidTools_Media' }
 ];
 
 // BigWigs packager flavors from release.json mapped to Brick client flavors.
