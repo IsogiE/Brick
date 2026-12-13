@@ -3501,7 +3501,14 @@ mod tests {
         let events = map_boss_events(&body, &pull).unwrap();
         let summary: Vec<_> = events
             .iter()
-            .map(|event| (event.at_ms - pull.start_ms, event.actor.as_str(), event.ability.as_str(), event.phase))
+            .map(|event| {
+                (
+                    event.at_ms - pull.start_ms,
+                    event.actor.as_str(),
+                    event.ability.as_str(),
+                    event.phase,
+                )
+            })
             .collect();
         assert_eq!(
             summary,
@@ -3512,8 +3519,24 @@ mod tests {
                 // An unnamed ability keeps its id; casts outside the pull or by
                 // an unlisted caster are left out.
                 (15_000, "An Add", "Spell 4003", None),
-                (25_000, "", "Intermission", Some(PhaseMark { id: 2, intermission: true })),
-                (35_000, "", "Phase 3", Some(PhaseMark { id: 3, intermission: false })),
+                (
+                    25_000,
+                    "",
+                    "Intermission",
+                    Some(PhaseMark {
+                        id: 2,
+                        intermission: true
+                    })
+                ),
+                (
+                    35_000,
+                    "",
+                    "Phase 3",
+                    Some(PhaseMark {
+                        id: 3,
+                        intermission: false
+                    })
+                ),
             ]
         );
         assert!(events.iter().all(|event| event.kind == EventKind::Boss));

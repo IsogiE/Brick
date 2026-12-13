@@ -158,11 +158,15 @@ pub struct BossNotes {
 
 impl BossNotes {
     pub fn parse(body: &Value) -> Option<Self> {
-        let notes = body["notes"].as_array().filter(|notes| notes.len() <= MAX_NOTES)?;
+        let notes = body["notes"]
+            .as_array()
+            .filter(|notes| notes.len() <= MAX_NOTES)?;
         let mut notes: Vec<BossNote> = notes
             .iter()
             .map(|note| {
-                let at_ms = note["atMs"].as_i64().filter(|at| (0..=MAX_NOTE_MS).contains(at))?;
+                let at_ms = note["atMs"]
+                    .as_i64()
+                    .filter(|at| (0..=MAX_NOTE_MS).contains(at))?;
                 let text: String = note["text"]
                     .as_str()?
                     .chars()
@@ -185,7 +189,10 @@ impl BossNotes {
     /// A copy with one note added, checked like the server checks it.
     pub fn with_note(&self, at_ms: i64, text: &str) -> Result<Self, String> {
         let text = text.trim();
-        if text.is_empty() || text.chars().count() > MAX_NOTE_TEXT || text.chars().any(char::is_control) {
+        if text.is_empty()
+            || text.chars().count() > MAX_NOTE_TEXT
+            || text.chars().any(char::is_control)
+        {
             return Err(format!("A note is 1 to {MAX_NOTE_TEXT} characters."));
         }
         if !(0..=MAX_NOTE_MS).contains(&at_ms) {
@@ -270,24 +277,48 @@ mod tests {
         picks.set(3445, &add, false);
         assert_eq!(picks, BossPicks::default());
         let mut phase = cast(0, "");
-        phase.phase = Some(PhaseMark { id: 2, intermission: true });
+        phase.phase = Some(PhaseMark {
+            id: 2,
+            intermission: true,
+        });
         assert!(!picks.shown(3445, &phase));
     }
 
     #[test]
     fn the_picker_lists_each_logged_ability_once_with_its_count() {
         let mut phase = cast(0, "");
-        phase.phase = Some(PhaseMark { id: 2, intermission: false });
-        let list = logged_abilities(&[cast(20, "NPC"), cast(10, "Boss"), cast(20, "Boss"), cast(10, "Boss"), phase]);
+        phase.phase = Some(PhaseMark {
+            id: 2,
+            intermission: false,
+        });
+        let list = logged_abilities(&[
+            cast(20, "NPC"),
+            cast(10, "Boss"),
+            cast(20, "Boss"),
+            cast(10, "Boss"),
+            phase,
+        ]);
         let summary: Vec<_> = list
             .iter()
-            .map(|entry| (entry.sample.ability.as_str(), entry.count, entry.sample.class.as_str()))
+            .map(|entry| {
+                (
+                    entry.sample.ability.as_str(),
+                    entry.count,
+                    entry.sample.class.as_str(),
+                )
+            })
             .collect();
-        assert_eq!(summary, vec![("Ability 10", 2, "Boss"), ("Ability 20", 2, "Boss")]);
+        assert_eq!(
+            summary,
+            vec![("Ability 10", 2, "Boss"), ("Ability 20", 2, "Boss")]
+        );
         // Two spell IDs logged under one name are one entry, and one choice.
         let mut second = cast(11, "Boss");
         second.ability = "Ability 10".into();
-        assert_eq!(logged_abilities(&[cast(10, "Boss"), second.clone()]).len(), 1);
+        assert_eq!(
+            logged_abilities(&[cast(10, "Boss"), second.clone()]).len(),
+            1
+        );
         let mut picks = BossPicks::default();
         picks.set(1, &cast(10, "Boss"), false);
         assert!(!picks.shown(1, &second));
@@ -300,17 +331,35 @@ mod tests {
             "notes": [{ "atMs": 135000, "text": "Soak swap" }, { "atMs": 80000, "text": "Pain point" }]
         }))
         .unwrap();
-        assert_eq!(notes.notes[0], BossNote { at_ms: 80_000, text: "Pain point".into() });
+        assert_eq!(
+            notes.notes[0],
+            BossNote {
+                at_ms: 80_000,
+                text: "Pain point".into()
+            }
+        );
         assert!(notes.can_edit);
         let added = notes.with_note(215_000, "  Spread  ").unwrap();
-        assert_eq!(added.notes.last().unwrap(), &BossNote { at_ms: 215_000, text: "Spread".into() });
+        assert_eq!(
+            added.notes.last().unwrap(),
+            &BossNote {
+                at_ms: 215_000,
+                text: "Spread".into()
+            }
+        );
         assert_eq!(added.revision, 3);
         assert!(notes.with_note(1, "").is_err());
         assert!(notes.with_note(1, &"x".repeat(121)).is_err());
         assert!(notes.with_note(-1, "x").is_err());
         assert_eq!(added.without(0).notes.len(), 2);
         assert!(BossNotes::parse(&json!({ "encounter": 1, "difficulty": 5, "revision": 0, "notes": [{ "atMs": -5, "text": "x" }] })).is_none());
-        assert!(!BossNotes::parse(&json!({ "encounter": 1, "difficulty": 5, "revision": 0, "notes": [] })).unwrap().can_edit);
+        assert!(
+            !BossNotes::parse(
+                &json!({ "encounter": 1, "difficulty": 5, "revision": 0, "notes": [] })
+            )
+            .unwrap()
+            .can_edit
+        );
     }
 
     #[test]

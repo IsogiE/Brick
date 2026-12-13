@@ -962,7 +962,8 @@ impl ReviewUi {
                             }
                         } else if let Some(Action::Notes(encounter, difficulty)) = action {
                             self.notes_read_at = Some((encounter, difficulty, Instant::now()));
-                            self.notes_error = Some("Couldn't load boss notes. Brick will retry shortly.".into());
+                            self.notes_error =
+                                Some("Couldn't load boss notes. Brick will retry shortly.".into());
                         } else if matches!(action, Some(Action::SaveNotes(_))) {
                             self.notes_read_at = None;
                             self.notes_error = Some("The note wasn't saved. Try again.".into());
@@ -1019,7 +1020,10 @@ impl ReviewUi {
             });
             let retry = self.event_retry_after();
             let wait = retry.map_or(wait, |retry| wait.min(retry));
-            ctx.request_repaint_after(self.notes_sync_after().map_or(wait, |notes| wait.min(notes)));
+            ctx.request_repaint_after(
+                self.notes_sync_after()
+                    .map_or(wait, |notes| wait.min(notes)),
+            );
         }
         changed
     }
@@ -1182,15 +1186,19 @@ impl ReviewUi {
         } else {
             NOTES_SYNC
         };
-        Some(every.saturating_sub(at.elapsed()).max(Duration::from_millis(250)))
+        Some(
+            every
+                .saturating_sub(at.elapsed())
+                .max(Duration::from_millis(250)),
+        )
     }
 
     /// The shared notes of the open pull's boss, once read.
     fn current_notes(&self) -> Option<&BossNotes> {
         let pull = self.pull.as_ref()?;
-        self.notes
-            .as_ref()
-            .filter(|notes| (notes.encounter, notes.difficulty) == (pull.encounter, pull.difficulty))
+        self.notes.as_ref().filter(|notes| {
+            (notes.encounter, notes.difficulty) == (pull.encounter, pull.difficulty)
+        })
     }
 
     /// Tests that check other reads treat the open boss's notes as just read.
@@ -2709,8 +2717,8 @@ impl ReviewUi {
             }
             return None;
         };
-        let saving = self.notes_save.is_some()
-            || matches!(self.work_action, Some(Action::SaveNotes(_)));
+        let saving =
+            self.notes_save.is_some() || matches!(self.work_action, Some(Action::SaveNotes(_)));
         if notes.can_edit {
             ui.horizontal(|ui| {
                 ui.add(
@@ -5872,7 +5880,10 @@ mod tests {
             encounter: pull.encounter,
             difficulty: pull.difficulty,
             revision: 1,
-            notes: vec![boss_timeline::BossNote { at_ms: 80_000, text: "Pain point".into() }],
+            notes: vec![boss_timeline::BossNote {
+                at_ms: 80_000,
+                text: "Pain point".into(),
+            }],
             can_edit: false,
         };
         let deliver = |ui: &mut ReviewUi, notes: BossNotes| {
@@ -5894,10 +5905,17 @@ mod tests {
         assert!(matches!(ui.next_action(), Some(Action::Notes(..))));
         // A raider's timeline gains the notes row only when there are notes.
         let with_notes = ui.timeline_grid_height();
-        ui.notes = Some(BossNotes { notes: Vec::new(), ..notes.clone() });
+        ui.notes = Some(BossNotes {
+            notes: Vec::new(),
+            ..notes.clone()
+        });
         assert_eq!(with_notes - ui.timeline_grid_height(), 22.0);
         // An officer always sees it, to add the first note.
-        ui.notes = Some(BossNotes { notes: Vec::new(), can_edit: true, ..notes.clone() });
+        ui.notes = Some(BossNotes {
+            notes: Vec::new(),
+            can_edit: true,
+            ..notes.clone()
+        });
         assert_eq!(ui.timeline_grid_height(), with_notes);
         // A read that races an officer's pending save keeps the edit.
         let edited = notes.with_note(135_000, "Soak").unwrap();
@@ -7959,7 +7977,8 @@ mod tests {
             review_ui.select(pull.clone());
             review_ui.comparing = comparing;
             review_ui.kind = EventKind::Defensives;
-            review_ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
+            review_ui.loaded_events =
+                vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
             review_ui.events = (0..8000)
                 .map(|index| {
                     let group = match index % 4 {
@@ -8264,8 +8283,14 @@ mod tests {
             Some(DefensiveGroup::Healing)
         );
         assert!(!review_ui.cooldowns.visible(DefensiveGroup::Healing));
-        assert_eq!(review_ui.loaded_events, vec![EventKind::Deaths, EventKind::Boss]);
-        assert_eq!(review_ui.requested_events, vec![EventKind::Deaths, EventKind::Boss]);
+        assert_eq!(
+            review_ui.loaded_events,
+            vec![EventKind::Deaths, EventKind::Boss]
+        );
+        assert_eq!(
+            review_ui.requested_events,
+            vec![EventKind::Deaths, EventKind::Boss]
+        );
         assert_eq!(
             review_ui
                 .cooldown_editor
@@ -8622,7 +8647,8 @@ mod tests {
                 review_ui.active = true;
                 review_ui.select(pull);
                 review_ui.kind = EventKind::Defensives;
-                review_ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
+                review_ui.loaded_events =
+                    vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
                 review_ui.cooldown_editor = Some(CooldownEditor::new(
                     Default::default(),
                     &[],
@@ -8666,7 +8692,8 @@ mod tests {
                         phase: None,
                     })
                     .collect();
-                review_ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
+                review_ui.loaded_events =
+                    vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
                 review_ui.kind = EventKind::Defensives;
                 let ctx = egui::Context::default();
                 ctx.global_style_mut(|style| {

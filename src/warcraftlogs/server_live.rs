@@ -433,10 +433,16 @@ mod tests {
     fn boss_events_are_matched_to_the_requested_pull() {
         let (mut client, calls) = client(vec![
             (200, json!({"reports":1})),
-            (200, json!({"report":"AbCdEfGh12345678","fight":4,"casts":[]})),
+            (
+                200,
+                json!({"report":"AbCdEfGh12345678","fight":4,"casts":[]}),
+            ),
             (200, json!({"report":"AbCdEfGh12345678","fight":5})),
         ]);
-        assert_eq!(client.live_boss(&access(), &boss_pull()).unwrap()["fight"], 4);
+        assert_eq!(
+            client.live_boss(&access(), &boss_pull()).unwrap()["fight"],
+            4
+        );
         assert_eq!(
             calls.lock().unwrap()[1].1,
             "/v1/warcraftlogs/live/boss?report=AbCdEfGh12345678&fight=4"
@@ -453,13 +459,24 @@ mod tests {
             "notes":[{"atMs":80000,"text":"Pain point"}]});
         let (mut client, calls) = client(vec![
             (200, answer.clone()),
-            (200, json!({"encounter":3001,"difficulty":5,"revision":3,"canEdit":true,"notes":[]})),
+            (
+                200,
+                json!({"encounter":3001,"difficulty":5,"revision":3,"canEdit":true,"notes":[]}),
+            ),
             (403, json!({"error":"Only officers can change boss notes."})),
-            (200, json!({"encounter":3001,"difficulty":4,"revision":0,"notes":[]})),
+            (
+                200,
+                json!({"encounter":3001,"difficulty":4,"revision":0,"notes":[]}),
+            ),
         ]);
         let notes = client.boss_notes(&access(), 3001, 5).unwrap();
-        assert_eq!((notes.revision, notes.notes.len(), notes.can_edit), (2, 1, true));
-        let saved = client.save_boss_notes(&access(), &notes.without(0)).unwrap();
+        assert_eq!(
+            (notes.revision, notes.notes.len(), notes.can_edit),
+            (2, 1, true)
+        );
+        let saved = client
+            .save_boss_notes(&access(), &notes.without(0))
+            .unwrap();
         assert_eq!((saved.revision, saved.notes.len()), (3, 0));
         assert_eq!(
             client.save_boss_notes(&access(), &notes).unwrap_err(),
@@ -469,7 +486,10 @@ mod tests {
         assert!(client.boss_notes(&access(), 3001, 5).is_err());
         let calls = calls.lock().unwrap();
         assert_eq!(calls[0].1, "/v1/boss-notes?encounter=3001&difficulty=5");
-        assert_eq!((calls[1].0.clone(), calls[1].1.as_str()), (Method::PUT, "/v1/boss-notes/3001/5"));
+        assert_eq!(
+            (calls[1].0.clone(), calls[1].1.as_str()),
+            (Method::PUT, "/v1/boss-notes/3001/5")
+        );
         assert_eq!(calls[1].2, Some(json!({"revision":2,"notes":[]})));
         assert_eq!(
             calls[2].2,
