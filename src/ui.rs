@@ -2441,7 +2441,8 @@ fn addon_row(ui: &mut egui::Ui, row: AddonRow<'_>) -> bool {
         egui::vec2(ui.available_width(), 34.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            ui.hyperlink_to(
+            addon_link(
+                ui,
                 RichText::new(row.name).strong().color(primary_text()),
                 row.url,
             );
@@ -2469,6 +2470,50 @@ fn addon_row(ui: &mut egui::Ui, row: AddonRow<'_>) -> bool {
         },
     );
     clicked
+}
+
+/// A link whose hover underline sits at the same height under every name.
+/// egui's own hyperlink underlines at the bottom of the drawn letters, so a
+/// name with a descender (BugGrabber's "g") got a lower line than one
+/// without (Advance Raid Tools Media). This draws it at the text line's
+/// bottom instead, which depends only on the font.
+fn addon_link(ui: &mut egui::Ui, text: RichText, url: &str) -> egui::Response {
+    let label = egui::Label::new(text)
+        .sense(egui::Sense::click())
+        .selectable(false);
+    let (galley_pos, galley, response) = label.layout_in_ui(ui);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Link, ui.is_enabled(), galley.text())
+    });
+
+    if ui.is_rect_visible(response.rect) {
+        let text_rect = galley.rect.translate(galley_pos.to_vec2());
+        ui.painter()
+            .galley(galley_pos, galley, ui.visuals().text_color());
+        if response.hovered() || response.has_focus() {
+            let width = ui.style().interact(&response).fg_stroke.width;
+            let y = text_rect.bottom() - 1.0;
+            ui.painter().hline(
+                text_rect.x_range(),
+                y,
+                Stroke::new(width, ui.visuals().hyperlink_color),
+            );
+        }
+    }
+
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.clicked_with_open_in_background() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+    } else if response.clicked() {
+        ui.ctx().open_url(egui::OpenUrl::same_tab(url));
+    }
+    if ui.style().url_in_tooltip {
+        response.on_hover_text(url)
+    } else {
+        response
+    }
 }
 
 fn initial_presence_state() -> PresenceUiState {
