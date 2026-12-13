@@ -95,6 +95,9 @@ pub struct ExtraAddon {
     /// copy from another addon manager is replaced once with the same
     /// release and left alone after that.
     toc_version: bool,
+    /// Part of Advance Raid Tools itself, as its own folders are: always
+    /// installed and kept up to date, with no switch to turn it off.
+    pub always: bool,
 }
 
 pub const CATALOG: &[ExtraAddon] = &[
@@ -113,6 +116,7 @@ pub const CATALOG: &[ExtraAddon] = &[
         default_enabled: true,
         replaces: None,
         toc_version: true,
+        always: false,
     },
     ExtraAddon {
         id: "bugsack",
@@ -129,6 +133,7 @@ pub const CATALOG: &[ExtraAddon] = &[
         default_enabled: true,
         replaces: None,
         toc_version: true,
+        always: false,
     },
     ExtraAddon {
         id: "addon-profiler",
@@ -145,6 +150,7 @@ pub const CATALOG: &[ExtraAddon] = &[
         default_enabled: true,
         replaces: None,
         toc_version: true,
+        always: false,
     },
     // Off by default: raiders who use another boss mod should not get a
     // second one.
@@ -163,6 +169,7 @@ pub const CATALOG: &[ExtraAddon] = &[
         default_enabled: false,
         replaces: Some("bigwigs"),
         toc_version: true,
+        always: false,
     },
     // Sounds, fonts and textures that used to ship with WeakAuras. Forge's
     // debuff sounds can use its sounds, so every raider should have it.
@@ -181,6 +188,7 @@ pub const CATALOG: &[ExtraAddon] = &[
         default_enabled: true,
         replaces: None,
         toc_version: false,
+        always: false,
     },
     ExtraAddon {
         id: "art-media",
@@ -197,6 +205,7 @@ pub const CATALOG: &[ExtraAddon] = &[
         default_enabled: true,
         replaces: None,
         toc_version: true,
+        always: true,
     },
 ];
 
@@ -208,7 +217,7 @@ pub fn is_enabled(settings: &Settings, id: &str) -> bool {
     let Some(addon) = find(id) else {
         return false;
     };
-    saved_choice(&settings.extra_addons, addon).unwrap_or(addon.default_enabled)
+    addon.always || saved_choice(&settings.extra_addons, addon).unwrap_or(addon.default_enabled)
 }
 
 fn saved_choice(choices: &BTreeMap<String, bool>, addon: &ExtraAddon) -> Option<bool> {
@@ -1130,6 +1139,19 @@ mod tests {
         set_enabled(&mut settings.extra_addons, bugsack(), true);
         assert!(is_enabled(&settings, "buggrabber"));
         assert!(is_enabled(&settings, "bugsack"));
+    }
+
+    #[test]
+    fn art_media_is_part_of_art_and_cannot_be_turned_off() {
+        let mut settings = Settings::default();
+        let media = find("art-media").unwrap();
+        assert!(media.always);
+        assert!(CATALOG
+            .iter()
+            .filter(|addon| addon.always)
+            .all(|addon| addon.id == "art-media"));
+        set_enabled(&mut settings.extra_addons, media, false);
+        assert!(is_enabled(&settings, "art-media"));
     }
 
     #[test]

@@ -1668,13 +1668,32 @@ impl BrickApp {
                         toggle: None,
                     },
                 );
+                // Addons that are part of ART itself: always kept, no switch.
+                for extra in addon::extras::CATALOG.iter().filter(|extra| extra.always) {
+                    ui.separator();
+                    let version = self.view.extra_addon_versions.get(extra.id);
+                    addon_row(
+                        ui,
+                        AddonRow {
+                            name: extra.name,
+                            author: None,
+                            url: extra.project_url,
+                            version: version.map(String::as_str),
+                            toggle: None,
+                        },
+                    );
+                }
 
                 for group in addon::extras::Group::ALL {
+                    let addons: Vec<_> = addon::extras::CATALOG
+                        .iter()
+                        .filter(|extra| extra.group == group && !extra.always)
+                        .collect();
+                    if addons.is_empty() {
+                        continue;
+                    }
                     ui.add_space(10.0);
                     ui.label(RichText::new(group.title()).small().color(muted_text()));
-                    let addons = addon::extras::CATALOG
-                        .iter()
-                        .filter(|extra| extra.group == group);
                     for extra in addons {
                         ui.separator();
                         let enabled = addon::extras::is_enabled(&self.view.settings, extra.id);
