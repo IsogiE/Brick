@@ -22,9 +22,8 @@ use url::Url;
 
 use super::{
     addon_toc_matches_version, addons_dir_for_client, download_verified, ensure_sync_allowed,
-    fetch_signed_manifest, http_client, install_owned_folders_with,
-    is_sha256_hex,
-    record_log, recorded_version, sha256_hex, validate_zip_path, Flavor, LogLevel, Settings, WowClient,
+    fetch_signed_manifest, http_client, install_owned_folders_with, is_sha256_hex, record_log,
+    recorded_version, sha256_hex, validate_zip_path, Flavor, LogLevel, Settings, WowClient,
 };
 
 const FEED_URL: &str =
@@ -1272,26 +1271,44 @@ mod tests {
         let media = find("weakauras-sharedmedia").unwrap();
         assert!(!media.toc_version);
         let folder = "WeakAuras_SharedMedia";
-        let url = "https://github.com/WeakAuras/WeakAuras_SharedMedia/releases/download/1.0.3/WeakAuras_SharedMedia-1.0.3.zip";
+        let url = concat!(
+            "https://github.com/WeakAuras/WeakAuras_SharedMedia/releases/download/",
+            "1.0.3/WeakAuras_SharedMedia-1.0.3.zip"
+        );
         let mut entry = entry(url, &[folder]);
         entry.version = "1.0.3".into();
         assert!(validate_entry(media, &entry).is_ok());
 
         let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
         writer
-            .start_file(format!("{folder}/{folder}.toc"), SimpleFileOptions::default())
+            .start_file(
+                format!("{folder}/{folder}.toc"),
+                SimpleFileOptions::default(),
+            )
             .unwrap();
-        writer.write_all(b"## Interface: 120105\n## Title: WeakAuras SharedMedia\n").unwrap();
+        writer
+            .write_all(b"## Interface: 120105\n## Title: WeakAuras SharedMedia\n")
+            .unwrap();
         let zip = writer.finish().unwrap().into_inner();
 
         // a copy from another manager has no record, so Brick installs once
         fs::create_dir_all(addons.join(folder)).unwrap();
         assert!(needs_install(&client, media, &entry));
-        assert_eq!(installed_versions(std::slice::from_ref(&client)).get(media.id), None);
+        assert_eq!(
+            installed_versions(std::slice::from_ref(&client)).get(media.id),
+            None
+        );
         // a TOC-checked addon would refuse this package
         assert!(install_folders(&addons, "1.0.3", &[folder.to_string()], &zip).is_err());
-        install_owned_folders_with(media.id, &addons, "1.0.3", &[folder.to_string()], &zip, false)
-            .unwrap();
+        install_owned_folders_with(
+            media.id,
+            &addons,
+            "1.0.3",
+            &[folder.to_string()],
+            &zip,
+            false,
+        )
+        .unwrap();
         assert!(addons.join(folder).join(format!("{folder}.toc")).is_file());
         assert!(!needs_install(&client, media, &entry));
         assert_eq!(
