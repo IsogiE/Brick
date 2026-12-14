@@ -225,22 +225,22 @@ pub const MAX_POVS: usize = 50;
 /// roles, so the server refuses their saves rather than lose the rest.
 const SETUP_FORMAT: u64 = 2;
 
-/// What officers call a stream: the guild's own team stream, or a player's
+/// What officers call a stream: the guild's own stream, or a player's
 /// role. Streams are listed in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StreamRole {
-    Team,
+    Guild,
     Tank,
     Healer,
     Dps,
 }
 
 impl StreamRole {
-    pub const ALL: [Self; 4] = [Self::Team, Self::Tank, Self::Healer, Self::Dps];
+    pub const ALL: [Self; 4] = [Self::Guild, Self::Tank, Self::Healer, Self::Dps];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Team => "Team",
+            Self::Guild => "Guild",
             Self::Tank => "Tank",
             Self::Healer => "Healer",
             Self::Dps => "DPS",
@@ -249,7 +249,7 @@ impl StreamRole {
 
     fn name(self) -> &'static str {
         match self {
-            Self::Team => "team",
+            Self::Guild => "guild",
             Self::Tank => "tank",
             Self::Healer => "healer",
             Self::Dps => "dps",
@@ -1011,7 +1011,7 @@ mod tests {
                     1 => pov["role"] = json!("healer"),
                     2 => pov["role"] = json!("dps"),
                     3 => pov["role"] = json!("melee"),
-                    4 => pov["role"] = json!("team"),
+                    4 => pov["role"] = json!("guild"),
                     _ => {}
                 }
                 pov
@@ -1032,18 +1032,18 @@ mod tests {
         assert_eq!(sent_povs.len(), 50);
         assert_eq!(sent_povs[1], json!({ "name": "Raider 1", "twitch": "raider_1", "role": "healer" }));
         assert_eq!(sent_povs[3], json!({ "name": "Raider 3", "twitch": "raider_3" }));
-        assert_eq!(read[4].role, Some(StreamRole::Team));
-        assert_eq!(sent_povs[4]["role"], "team");
+        assert_eq!(read[4].role, Some(StreamRole::Guild));
+        assert_eq!(sent_povs[4]["role"], "guild");
     }
 
     #[test]
     fn pulls_carry_each_streams_role() {
         let mut body = answer();
-        body["povs"] = json!([{ "name": "Wexi", "role": "healer" }, { "name": "Stove", "role": "other" }, { "name": "Echo", "role": "team" }]);
+        body["povs"] = json!([{ "name": "Wexi", "role": "healer" }, { "name": "Stove", "role": "other" }, { "name": "Echo", "role": "guild" }]);
         let pulls = parse_pulls(&body).unwrap();
         assert_eq!(
             pulls.povs,
-            [("Wexi".into(), Some(StreamRole::Healer)), ("Stove".into(), None), ("Echo".into(), Some(StreamRole::Team))]
+            [("Wexi".into(), Some(StreamRole::Healer)), ("Stove".into(), None), ("Echo".into(), Some(StreamRole::Guild))]
         );
         assert!(parse_pulls(&answer()).unwrap().povs.is_empty());
     }

@@ -501,11 +501,11 @@ fn dropdown(
         });
 }
 
-/// The WoW role icon, or the team stream's own icon.
+/// The WoW role icon, or the guild stream's own icon.
 fn role_texture(ctx: &egui::Context, role: StreamRole) -> egui::TextureHandle {
     use crate::profile::RaidRole;
     let raid = match role {
-        StreamRole::Team => None,
+        StreamRole::Guild => None,
         StreamRole::Tank => Some(RaidRole::Tank),
         StreamRole::Healer => Some(RaidRole::Healer),
         StreamRole::Dps => Some(RaidRole::Dps),
@@ -513,18 +513,18 @@ fn role_texture(ctx: &egui::Context, role: StreamRole) -> egui::TextureHandle {
     if let Some(raid) = raid {
         return crate::profile::role_texture(ctx, raid);
     }
-    let id = egui::Id::new("competitor-team-stream-texture");
+    let id = egui::Id::new("competitor-guild-stream-texture");
     if let Some(texture) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
         return texture;
     }
-    let image = image::load_from_memory(include_bytes!("assets/roles/team.png"))
-        .expect("bundled team stream icon")
+    let image = image::load_from_memory(include_bytes!("assets/roles/guild.png"))
+        .expect("bundled guild stream icon")
         .to_rgba8();
     let color = egui::ColorImage::from_rgba_unmultiplied(
         [image.width() as usize, image.height() as usize],
         image.as_raw(),
     );
-    let texture = ctx.load_texture("Team stream", color, egui::TextureOptions::LINEAR);
+    let texture = ctx.load_texture("Guild stream", color, egui::TextureOptions::LINEAR);
     ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
     texture
 }
@@ -1407,7 +1407,7 @@ impl CompetitorsUi {
         });
     }
 
-    /// Every stream that has video in the loaded tier: the team stream,
+    /// Every stream that has video in the loaded tier: the guild stream,
     /// tanks, healers, DPS, then streams with no role, each in the officers'
     /// order.
     fn streams(&self) -> Vec<String> {
@@ -2952,10 +2952,10 @@ mod tests {
     }
 
     #[test]
-    fn the_stream_list_puts_the_team_then_tanks_healers_and_dps_first() {
+    fn the_stream_list_puts_the_guild_stream_then_tanks_healers_and_dps_first() {
         let mut body = json!({
             "guild": "liquid", "raid": "the-venomous-abyss", "difficulty": 5,
-            "povs": [{ "name": "Heals", "role": "healer" }, { "name": "Tank", "role": "tank" }, { "name": "Pew", "role": "dps" }, { "name": "Echo", "role": "team" }],
+            "povs": [{ "name": "Heals", "role": "healer" }, { "name": "Tank", "role": "tank" }, { "name": "Pew", "role": "dps" }, { "name": "Echo", "role": "guild" }],
             "bosses": [{ "encounter": 3492, "name": "Ula'tek", "pulls": [
                 { "id": 2, "startMs": 1_788_417_594_682_i64, "endMs": 1_788_417_703_682_i64, "kill": false, "percent": 85.42, "videos": [] } ] }]
         });
