@@ -55,7 +55,7 @@ pub fn role_order(role: Option<RaidRole>) -> u8 {
     }
 }
 
-fn role_texture(ctx: &egui::Context, role: RaidRole) -> egui::TextureHandle {
+pub(crate) fn role_texture(ctx: &egui::Context, role: RaidRole) -> egui::TextureHandle {
     let id = egui::Id::new(("wow-role-texture", role.label()));
     if let Some(texture) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
         return texture;

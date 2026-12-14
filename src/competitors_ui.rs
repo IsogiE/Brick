@@ -3,7 +3,9 @@
 //! terms ask); there are no deaths or cooldowns without the guild's logs.
 
 use crate::boss_timeline::{self, BossNotes};
-use crate::competitors::{self, Boss, Overview, Pull, Pulls, Setup, Show, Video, HEROIC, MYTHIC};
+use crate::competitors::{
+    self, Boss, Overview, Pull, Pulls, Setup, Show, StreamRole, Video, HEROIC, MYTHIC,
+};
 use crate::stream_player::{PlaybackCommand, ProviderSessions, StreamPlayer};
 use crate::stream_preferences::Preferences;
 use crate::stream_widgets::{ACCENT, MUTED, TEXT};
@@ -496,6 +498,81 @@ fn dropdown(
             ui.set_min_width(button.rect.width());
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             contents(ui);
+        });
+}
+
+/// The WoW role icon, or the guild stream's own icon.
+fn role_texture(ctx: &egui::Context, role: StreamRole) -> egui::TextureHandle {
+    use crate::profile::RaidRole;
+    let raid = match role {
+        StreamRole::Guild => None,
+        StreamRole::Tank => Some(RaidRole::Tank),
+        StreamRole::Healer => Some(RaidRole::Healer),
+        StreamRole::Dps => Some(RaidRole::Dps),
+    };
+    if let Some(raid) = raid {
+        return crate::profile::role_texture(ctx, raid);
+    }
+    let id = egui::Id::new("competitor-guild-stream-texture");
+    if let Some(texture) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
+        return texture;
+    }
+    let image = image::load_from_memory(include_bytes!("assets/roles/guild.png"))
+        .expect("bundled guild stream icon")
+        .to_rgba8();
+    let color = egui::ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    );
+    let texture = ctx.load_texture("Guild stream", color, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+    texture
+}
+
+/// A button's text with the role's icon in front of it.
+fn with_role_icon<'a>(ui: &egui::Ui, role: Option<StreamRole>, text: RichText) -> egui::Button<'a> {
+    match role {
+        Some(role) => egui::Button::image_and_text(
+            egui::Image::new(&role_texture(ui.ctx(), role))
+                .fit_to_exact_size(egui::vec2(16.0, 16.0)),
+            text,
+        ),
+        None => egui::Button::new(text),
+    }
+}
+
+/// A stream's role in the setup: Tank, Healer, DPS or None, with its icon.
+fn role_dropdown(ui: &mut egui::Ui, id: impl std::hash::Hash, role: &mut Option<StreamRole>) {
+    let text = RichText::new(role.map_or("None", StreamRole::label)).color(if role.is_some() {
+        TEXT
+    } else {
+        MUTED
+    });
+    let button = ui.add(
+        with_role_icon(ui, *role, text)
+            .right_text(RichText::new("⏷").small())
+            .wrap_mode(egui::TextWrapMode::Extend)
+            .min_size(egui::vec2(110.0, 0.0)),
+    );
+    egui::Popup::menu(&button)
+        .id(egui::Id::new(id))
+        .width(button.rect.width())
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+        .show(|ui| {
+            ui.set_min_width(button.rect.width());
+            for option in StreamRole::ALL.map(Some).into_iter().chain([None]) {
+                let label = RichText::new(option.map_or("None", StreamRole::label));
+                if ui
+                    .add(
+                        with_role_icon(ui, option, label)
+                            .selected(*role == option)
+                            .frame_when_inactive(false),
+                    )
+                    .clicked()
+                {
+                    *role = option;
+                }
+            }
         });
 }
 
@@ -1329,9 +1406,38 @@ impl CompetitorsUi {
         });
     }
 
-    /// Every stream that has video in the loaded tier, in the order the
-    /// server lists them on each pull.
+    /// Every stream that has video in the loaded tier: the guild stream,
+    /// tanks, healers, DPS, then streams with no role, each in the officers'
+    /// order.
     fn streams(&self) -> Vec<String> {
+        let mut names = self.listed_streams();
+        let listed = self
+            .pulls
+            .as_ref()
+            .map(|(_, pulls, _)| pulls.povs.as_slice())
+            .unwrap_or_default();
+        names.sort_by_key(|name| {
+            (
+                self.stream_role(name)
+                    .map_or(StreamRole::ALL.len(), |role| role as usize),
+                listed
+                    .iter()
+                    .position(|(pov, _)| pov == name)
+                    .unwrap_or(usize::MAX),
+            )
+        });
+        names
+    }
+
+    /// The role officers gave a stream, for its icon.
+    fn stream_role(&self, name: &str) -> Option<StreamRole> {
+        self.pulls
+            .as_ref()
+            .and_then(|(_, pulls, _)| pulls.povs.iter().find(|(pov, _)| pov == name))
+            .and_then(|(_, role)| *role)
+    }
+
+    fn listed_streams(&self) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         let Some((_, pulls, _)) = self.pulls.as_ref() else {
             return names;
@@ -1364,13 +1470,34 @@ impl CompetitorsUi {
             return;
         };
         let mut picked = None;
-        dropdown(ui, "competitor-pov", RichText::new(&current), 160.0, |ui| {
-            for name in &streams {
-                if ui.selectable_label(*name == current, name).clicked() {
-                    picked = Some(name.clone());
-                }
-            }
-        });
+        let roles: Vec<_> = streams.iter().map(|name| self.stream_role(name)).collect();
+        let button = ui.add(
+            with_role_icon(ui, self.stream_role(&current), RichText::new(&current))
+                .right_text(RichText::new("⏷").small())
+                .min_size(egui::vec2(160.0, ui.spacing().interact_size.y)),
+        );
+        egui::Popup::menu(&button)
+            .id(egui::Id::new("competitor-pov"))
+            .width(button.rect.width())
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+            .show(|ui| {
+                ui.set_min_width(button.rect.width());
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                // A whole roster of streams scrolls instead of running off the window.
+                egui::ScrollArea::vertical()
+                    .max_height(420.0)
+                    .show(ui, |ui| {
+                        for (name, role) in streams.iter().zip(&roles) {
+                            let item = with_role_icon(ui, *role, RichText::new(name))
+                                .selected(*name == current)
+                                .frame_when_inactive(false)
+                                .min_size(egui::vec2(ui.available_width(), 0.0));
+                            if ui.add(item).clicked() {
+                                picked = Some(name.clone());
+                            }
+                        }
+                    });
+            });
         let Some(pov) = picked.filter(|pov| *pov != current) else {
             return;
         };
@@ -2046,6 +2173,7 @@ impl CompetitorsUi {
             );
             ui.add_space(4.0);
             let mut remove_pov = None;
+            let pick = self.setup_pick;
             for (number, pov) in guild.povs.iter_mut().enumerate() {
                 egui::Frame::new()
                     .fill(Color32::from_rgb(21, 23, 28))
@@ -2055,6 +2183,13 @@ impl CompetitorsUi {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
+                            labelled(ui, "Role", 110.0, |ui| {
+                                role_dropdown(
+                                    ui,
+                                    ("competitor-pov-role", pick, number),
+                                    &mut pov.role,
+                                );
+                            });
                             labelled(ui, "Stream name", 150.0, |ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut pov.name)
@@ -2113,7 +2248,7 @@ impl CompetitorsUi {
             if let Some(number) = remove_pov {
                 guild.povs.remove(number);
             }
-            if guild.povs.len() < 16
+            if guild.povs.len() < competitors::MAX_POVS
                 && ui
                     .button("+ Add another stream (like a player's own channel)")
                     .clicked()
@@ -2823,6 +2958,31 @@ mod tests {
         let key = ui.pulls_key().unwrap();
         ui.adopt_pulls(key, pulls());
         ui
+    }
+
+    #[test]
+    fn the_stream_list_puts_the_guild_stream_then_tanks_healers_and_dps_first() {
+        let mut body = json!({
+            "guild": "liquid", "raid": "the-venomous-abyss", "difficulty": 5,
+            "povs": [{ "name": "Heals", "role": "healer" }, { "name": "Tank", "role": "tank" }, { "name": "Pew", "role": "dps" }, { "name": "Echo", "role": "guild" }],
+            "bosses": [{ "encounter": 3492, "name": "Ula'tek", "pulls": [
+                { "id": 2, "startMs": 1_788_417_594_682_i64, "endMs": 1_788_417_703_682_i64, "kill": false, "percent": 85.42, "videos": [] } ] }]
+        });
+        body["bosses"][0]["pulls"][0]["videos"] = json!(["None", "Pew", "Heals", "Tank", "Echo"]
+            .iter()
+            .enumerate()
+            .map(|(number, pov)| json!({ "pov": pov, "provider": "twitch", "id": format!("26170000{number}"), "seconds": 10 }))
+            .collect::<Vec<_>>());
+        let mut ui = CompetitorsUi {
+            guild: Some("liquid".into()),
+            tier: Some("the-venomous-abyss".into()),
+            ..Default::default()
+        };
+        let key = ui.pulls_key().unwrap();
+        ui.adopt_pulls(key, competitors::parse_pulls(&body).unwrap());
+        assert_eq!(ui.streams(), ["Echo", "Tank", "Heals", "Pew", "None"]);
+        assert_eq!(ui.stream_role("Heals"), Some(StreamRole::Healer));
+        assert_eq!(ui.stream_role("None"), None);
     }
 
     #[test]
