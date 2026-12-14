@@ -499,6 +499,55 @@ fn dropdown(
         });
 }
 
+/// A button's text with the role's icon in front of it.
+fn with_role_icon<'a>(
+    ui: &egui::Ui,
+    role: Option<crate::profile::RaidRole>,
+    text: RichText,
+) -> egui::Button<'a> {
+    match role {
+        Some(role) => egui::Button::image_and_text(
+            egui::Image::new(&crate::profile::role_texture(ui.ctx(), role))
+                .fit_to_exact_size(egui::vec2(16.0, 16.0)),
+            text,
+        ),
+        None => egui::Button::new(text),
+    }
+}
+
+/// A stream's role in the setup: Tank, Healer, DPS or None, with its icon.
+fn role_dropdown(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    role: &mut Option<crate::profile::RaidRole>,
+) {
+    use crate::profile::RaidRole;
+    let text = RichText::new(role.map_or("None", RaidRole::label))
+        .color(if role.is_some() { TEXT } else { MUTED });
+    let button = ui.add(
+        with_role_icon(ui, *role, text)
+            .right_text(RichText::new("⏷").small())
+            .wrap_mode(egui::TextWrapMode::Extend)
+            .min_size(egui::vec2(110.0, 0.0)),
+    );
+    egui::Popup::menu(&button)
+        .id(egui::Id::new(id))
+        .width(button.rect.width())
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+        .show(|ui| {
+            ui.set_min_width(button.rect.width());
+            for option in [Some(RaidRole::Tank), Some(RaidRole::Healer), Some(RaidRole::Dps), None] {
+                let label = RichText::new(option.map_or("None", RaidRole::label));
+                if ui
+                    .add(with_role_icon(ui, option, label).selected(*role == option).frame_when_inactive(false))
+                    .clicked()
+                {
+                    *role = option;
+                }
+            }
+        });
+}
+
 fn clock(seconds: i64) -> String {
     let s = seconds.max(0);
     format!("{}:{:02}", s / 60, s % 60)
@@ -1378,27 +1427,31 @@ impl CompetitorsUi {
         };
         let mut picked = None;
         let roles: Vec<_> = streams.iter().map(|name| self.stream_role(name)).collect();
-        let any_role = roles.iter().any(Option::is_some);
-        crate::profile::role_icon(ui, self.stream_role(&current));
-        dropdown(ui, "competitor-pov", RichText::new(&current), 160.0, |ui| {
-            // A whole roster of streams scrolls instead of running off the window.
-            egui::ScrollArea::vertical()
-                .max_height(420.0)
-                .show(ui, |ui| {
+        let button = ui.add(
+            with_role_icon(ui, self.stream_role(&current), RichText::new(&current))
+                .right_text(RichText::new("⏷").small())
+                .min_size(egui::vec2(160.0, ui.spacing().interact_size.y)),
+        );
+        egui::Popup::menu(&button)
+            .id(egui::Id::new("competitor-pov"))
+            .width(button.rect.width())
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+            .show(|ui| {
+                ui.set_min_width(button.rect.width());
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                // A whole roster of streams scrolls instead of running off the window.
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                     for (name, role) in streams.iter().zip(&roles) {
-                        ui.horizontal(|ui| {
-                            if role.is_some() {
-                                crate::profile::role_icon(ui, *role);
-                            } else if any_role {
-                                ui.add_space(18.0 + ui.spacing().item_spacing.x);
-                            }
-                            if ui.selectable_label(*name == current, name).clicked() {
-                                picked = Some(name.clone());
-                            }
-                        });
+                        let item = with_role_icon(ui, *role, RichText::new(name))
+                            .selected(*name == current)
+                            .frame_when_inactive(false)
+                            .min_size(egui::vec2(ui.available_width(), 0.0));
+                        if ui.add(item).clicked() {
+                            picked = Some(name.clone());
+                        }
                     }
                 });
-        });
+            });
         let Some(pov) = picked.filter(|pov| *pov != current) else {
             return;
         };
@@ -2074,6 +2127,7 @@ impl CompetitorsUi {
             );
             ui.add_space(4.0);
             let mut remove_pov = None;
+            let pick = self.setup_pick;
             for (number, pov) in guild.povs.iter_mut().enumerate() {
                 egui::Frame::new()
                     .fill(Color32::from_rgb(21, 23, 28))
@@ -2083,18 +2137,8 @@ impl CompetitorsUi {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            labelled(ui, "Role", 124.0, |ui| {
-                                ui.horizontal(|ui| {
-                                    crate::profile::role_icon(ui, pov.role);
-                                    if pov.role.is_none() {
-                                        ui.add_space(18.0 + ui.spacing().item_spacing.x);
-                                    }
-                                    crate::profile::role_picker(
-                                        ui,
-                                        ("competitor-pov-role", self.setup_pick, number),
-                                        &mut pov.role,
-                                    );
-                                });
+                            labelled(ui, "Role", 110.0, |ui| {
+                                role_dropdown(ui, ("competitor-pov-role", pick, number), &mut pov.role);
                             });
                             labelled(ui, "Stream name", 150.0, |ui| {
                                 ui.add(
