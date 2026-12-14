@@ -1329,9 +1329,22 @@ impl CompetitorsUi {
         });
     }
 
-    /// Every stream that has video in the loaded tier, in the order the
-    /// server lists them on each pull.
+    /// Every stream that has video in the loaded tier: tanks, healers, DPS,
+    /// then streams with no role, each in the order the server lists them.
     fn streams(&self) -> Vec<String> {
+        let mut names = self.listed_streams();
+        names.sort_by_key(|name| crate::profile::role_order(self.stream_role(name)));
+        names
+    }
+
+    /// The role officers gave a stream, for its icon.
+    fn stream_role(&self, name: &str) -> Option<crate::profile::RaidRole> {
+        self.pulls
+            .as_ref()
+            .and_then(|(_, pulls, _)| pulls.roles.get(name).copied())
+    }
+
+    fn listed_streams(&self) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         let Some((_, pulls, _)) = self.pulls.as_ref() else {
             return names;
@@ -1364,12 +1377,27 @@ impl CompetitorsUi {
             return;
         };
         let mut picked = None;
+        let roles: Vec<_> = streams.iter().map(|name| self.stream_role(name)).collect();
+        let any_role = roles.iter().any(Option::is_some);
+        crate::profile::role_icon(ui, self.stream_role(&current));
         dropdown(ui, "competitor-pov", RichText::new(&current), 160.0, |ui| {
-            for name in &streams {
-                if ui.selectable_label(*name == current, name).clicked() {
-                    picked = Some(name.clone());
-                }
-            }
+            // A whole roster of streams scrolls instead of running off the window.
+            egui::ScrollArea::vertical()
+                .max_height(420.0)
+                .show(ui, |ui| {
+                    for (name, role) in streams.iter().zip(&roles) {
+                        ui.horizontal(|ui| {
+                            if role.is_some() {
+                                crate::profile::role_icon(ui, *role);
+                            } else if any_role {
+                                ui.add_space(18.0 + ui.spacing().item_spacing.x);
+                            }
+                            if ui.selectable_label(*name == current, name).clicked() {
+                                picked = Some(name.clone());
+                            }
+                        });
+                    }
+                });
         });
         let Some(pov) = picked.filter(|pov| *pov != current) else {
             return;
@@ -2055,6 +2083,19 @@ impl CompetitorsUi {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
+                            labelled(ui, "Role", 124.0, |ui| {
+                                ui.horizontal(|ui| {
+                                    crate::profile::role_icon(ui, pov.role);
+                                    if pov.role.is_none() {
+                                        ui.add_space(18.0 + ui.spacing().item_spacing.x);
+                                    }
+                                    crate::profile::role_picker(
+                                        ui,
+                                        ("competitor-pov-role", self.setup_pick, number),
+                                        &mut pov.role,
+                                    );
+                                });
+                            });
                             labelled(ui, "Stream name", 150.0, |ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut pov.name)
@@ -2113,7 +2154,7 @@ impl CompetitorsUi {
             if let Some(number) = remove_pov {
                 guild.povs.remove(number);
             }
-            if guild.povs.len() < 16
+            if guild.povs.len() < competitors::MAX_POVS
                 && ui
                     .button("+ Add another stream (like a player's own channel)")
                     .clicked()
@@ -2823,6 +2864,31 @@ mod tests {
         let key = ui.pulls_key().unwrap();
         ui.adopt_pulls(key, pulls());
         ui
+    }
+
+    #[test]
+    fn the_stream_list_puts_tanks_then_healers_then_dps_first() {
+        let mut body = json!({
+            "guild": "liquid", "raid": "the-venomous-abyss", "difficulty": 5,
+            "povs": [{ "name": "Heals", "role": "healer" }, { "name": "Tank", "role": "tank" }, { "name": "Pew", "role": "dps" }],
+            "bosses": [{ "encounter": 3492, "name": "Ula'tek", "pulls": [
+                { "id": 2, "startMs": 1_788_417_594_682_i64, "endMs": 1_788_417_703_682_i64, "kill": false, "percent": 85.42, "videos": [] } ] }]
+        });
+        body["bosses"][0]["pulls"][0]["videos"] = json!(["None", "Pew", "Heals", "Tank"]
+            .iter()
+            .enumerate()
+            .map(|(number, pov)| json!({ "pov": pov, "provider": "twitch", "id": format!("26170000{number}"), "seconds": 10 }))
+            .collect::<Vec<_>>());
+        let mut ui = CompetitorsUi {
+            guild: Some("liquid".into()),
+            tier: Some("the-venomous-abyss".into()),
+            ..Default::default()
+        };
+        let key = ui.pulls_key().unwrap();
+        ui.adopt_pulls(key, competitors::parse_pulls(&body).unwrap());
+        assert_eq!(ui.streams(), ["Tank", "Heals", "Pew", "None"]);
+        assert_eq!(ui.stream_role("Heals"), Some(crate::profile::RaidRole::Healer));
+        assert_eq!(ui.stream_role("None"), None);
     }
 
     #[test]
