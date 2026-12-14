@@ -530,11 +530,7 @@ fn role_texture(ctx: &egui::Context, role: StreamRole) -> egui::TextureHandle {
 }
 
 /// A button's text with the role's icon in front of it.
-fn with_role_icon<'a>(
-    ui: &egui::Ui,
-    role: Option<StreamRole>,
-    text: RichText,
-) -> egui::Button<'a> {
+fn with_role_icon<'a>(ui: &egui::Ui, role: Option<StreamRole>, text: RichText) -> egui::Button<'a> {
     match role {
         Some(role) => egui::Button::image_and_text(
             egui::Image::new(&role_texture(ui.ctx(), role))
@@ -546,13 +542,12 @@ fn with_role_icon<'a>(
 }
 
 /// A stream's role in the setup: Tank, Healer, DPS or None, with its icon.
-fn role_dropdown(
-    ui: &mut egui::Ui,
-    id: impl std::hash::Hash,
-    role: &mut Option<StreamRole>,
-) {
-    let text = RichText::new(role.map_or("None", StreamRole::label))
-        .color(if role.is_some() { TEXT } else { MUTED });
+fn role_dropdown(ui: &mut egui::Ui, id: impl std::hash::Hash, role: &mut Option<StreamRole>) {
+    let text = RichText::new(role.map_or("None", StreamRole::label)).color(if role.is_some() {
+        TEXT
+    } else {
+        MUTED
+    });
     let button = ui.add(
         with_role_icon(ui, *role, text)
             .right_text(RichText::new("⏷").small())
@@ -568,7 +563,11 @@ fn role_dropdown(
             for option in StreamRole::ALL.map(Some).into_iter().chain([None]) {
                 let label = RichText::new(option.map_or("None", StreamRole::label));
                 if ui
-                    .add(with_role_icon(ui, option, label).selected(*role == option).frame_when_inactive(false))
+                    .add(
+                        with_role_icon(ui, option, label)
+                            .selected(*role == option)
+                            .frame_when_inactive(false),
+                    )
                     .clicked()
                 {
                     *role = option;
@@ -1419,8 +1418,12 @@ impl CompetitorsUi {
             .unwrap_or_default();
         names.sort_by_key(|name| {
             (
-                self.stream_role(name).map_or(StreamRole::ALL.len(), |role| role as usize),
-                listed.iter().position(|(pov, _)| pov == name).unwrap_or(usize::MAX),
+                self.stream_role(name)
+                    .map_or(StreamRole::ALL.len(), |role| role as usize),
+                listed
+                    .iter()
+                    .position(|(pov, _)| pov == name)
+                    .unwrap_or(usize::MAX),
             )
         });
         names
@@ -1481,17 +1484,19 @@ impl CompetitorsUi {
                 ui.set_min_width(button.rect.width());
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 // A whole roster of streams scrolls instead of running off the window.
-                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                    for (name, role) in streams.iter().zip(&roles) {
-                        let item = with_role_icon(ui, *role, RichText::new(name))
-                            .selected(*name == current)
-                            .frame_when_inactive(false)
-                            .min_size(egui::vec2(ui.available_width(), 0.0));
-                        if ui.add(item).clicked() {
-                            picked = Some(name.clone());
+                egui::ScrollArea::vertical()
+                    .max_height(420.0)
+                    .show(ui, |ui| {
+                        for (name, role) in streams.iter().zip(&roles) {
+                            let item = with_role_icon(ui, *role, RichText::new(name))
+                                .selected(*name == current)
+                                .frame_when_inactive(false)
+                                .min_size(egui::vec2(ui.available_width(), 0.0));
+                            if ui.add(item).clicked() {
+                                picked = Some(name.clone());
+                            }
                         }
-                    }
-                });
+                    });
             });
         let Some(pov) = picked.filter(|pov| *pov != current) else {
             return;
@@ -2179,7 +2184,11 @@ impl CompetitorsUi {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             labelled(ui, "Role", 110.0, |ui| {
-                                role_dropdown(ui, ("competitor-pov-role", pick, number), &mut pov.role);
+                                role_dropdown(
+                                    ui,
+                                    ("competitor-pov-role", pick, number),
+                                    &mut pov.role,
+                                );
                             });
                             labelled(ui, "Stream name", 150.0, |ui| {
                                 ui.add(

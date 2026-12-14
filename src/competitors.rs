@@ -1024,14 +1024,25 @@ mod tests {
         assert_eq!(read.len(), 50);
         assert_eq!(
             read[..4].iter().map(|pov| pov.role).collect::<Vec<_>>(),
-            [Some(StreamRole::Tank), Some(StreamRole::Healer), Some(StreamRole::Dps), None]
+            [
+                Some(StreamRole::Tank),
+                Some(StreamRole::Healer),
+                Some(StreamRole::Dps),
+                None
+            ]
         );
         let sent = setup.to_json();
         assert_eq!(sent["format"], 2);
         let sent_povs = sent["setup"]["guilds"][0]["povs"].as_array().unwrap();
         assert_eq!(sent_povs.len(), 50);
-        assert_eq!(sent_povs[1], json!({ "name": "Raider 1", "twitch": "raider_1", "role": "healer" }));
-        assert_eq!(sent_povs[3], json!({ "name": "Raider 3", "twitch": "raider_3" }));
+        assert_eq!(
+            sent_povs[1],
+            json!({ "name": "Raider 1", "twitch": "raider_1", "role": "healer" })
+        );
+        assert_eq!(
+            sent_povs[3],
+            json!({ "name": "Raider 3", "twitch": "raider_3" })
+        );
         assert_eq!(read[4].role, Some(StreamRole::Guild));
         assert_eq!(sent_povs[4]["role"], "guild");
     }
@@ -1043,7 +1054,11 @@ mod tests {
         let pulls = parse_pulls(&body).unwrap();
         assert_eq!(
             pulls.povs,
-            [("Wexi".into(), Some(StreamRole::Healer)), ("Stove".into(), None), ("Echo".into(), Some(StreamRole::Guild))]
+            [
+                ("Wexi".into(), Some(StreamRole::Healer)),
+                ("Stove".into(), None),
+                ("Echo".into(), Some(StreamRole::Guild))
+            ]
         );
         assert!(parse_pulls(&answer()).unwrap().povs.is_empty());
     }
