@@ -3,7 +3,9 @@
 //! terms ask); there are no deaths or cooldowns without the guild's logs.
 
 use crate::boss_timeline::{self, BossNotes};
-use crate::competitors::{self, Boss, Overview, Pull, Pulls, Setup, Show, Video, HEROIC, MYTHIC};
+use crate::competitors::{
+    self, Boss, Overview, Pull, Pulls, Setup, Show, StreamRole, Video, HEROIC, MYTHIC,
+};
 use crate::stream_player::{PlaybackCommand, ProviderSessions, StreamPlayer};
 use crate::stream_preferences::Preferences;
 use crate::stream_widgets::{ACCENT, MUTED, TEXT};
@@ -499,15 +501,43 @@ fn dropdown(
         });
 }
 
+/// The WoW role icon, or the team stream's own icon.
+fn role_texture(ctx: &egui::Context, role: StreamRole) -> egui::TextureHandle {
+    use crate::profile::RaidRole;
+    let raid = match role {
+        StreamRole::Team => None,
+        StreamRole::Tank => Some(RaidRole::Tank),
+        StreamRole::Healer => Some(RaidRole::Healer),
+        StreamRole::Dps => Some(RaidRole::Dps),
+    };
+    if let Some(raid) = raid {
+        return crate::profile::role_texture(ctx, raid);
+    }
+    let id = egui::Id::new("competitor-team-stream-texture");
+    if let Some(texture) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
+        return texture;
+    }
+    let image = image::load_from_memory(include_bytes!("assets/roles/team.png"))
+        .expect("bundled team stream icon")
+        .to_rgba8();
+    let color = egui::ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    );
+    let texture = ctx.load_texture("Team stream", color, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+    texture
+}
+
 /// A button's text with the role's icon in front of it.
 fn with_role_icon<'a>(
     ui: &egui::Ui,
-    role: Option<crate::profile::RaidRole>,
+    role: Option<StreamRole>,
     text: RichText,
 ) -> egui::Button<'a> {
     match role {
         Some(role) => egui::Button::image_and_text(
-            egui::Image::new(&crate::profile::role_texture(ui.ctx(), role))
+            egui::Image::new(&role_texture(ui.ctx(), role))
                 .fit_to_exact_size(egui::vec2(16.0, 16.0)),
             text,
         ),
@@ -519,10 +549,9 @@ fn with_role_icon<'a>(
 fn role_dropdown(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash,
-    role: &mut Option<crate::profile::RaidRole>,
+    role: &mut Option<StreamRole>,
 ) {
-    use crate::profile::RaidRole;
-    let text = RichText::new(role.map_or("None", RaidRole::label))
+    let text = RichText::new(role.map_or("None", StreamRole::label))
         .color(if role.is_some() { TEXT } else { MUTED });
     let button = ui.add(
         with_role_icon(ui, *role, text)
@@ -536,8 +565,8 @@ fn role_dropdown(
         .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
         .show(|ui| {
             ui.set_min_width(button.rect.width());
-            for option in [Some(RaidRole::Tank), Some(RaidRole::Healer), Some(RaidRole::Dps), None] {
-                let label = RichText::new(option.map_or("None", RaidRole::label));
+            for option in StreamRole::ALL.map(Some).into_iter().chain([None]) {
+                let label = RichText::new(option.map_or("None", StreamRole::label));
                 if ui
                     .add(with_role_icon(ui, option, label).selected(*role == option).frame_when_inactive(false))
                     .clicked()
@@ -1378,19 +1407,31 @@ impl CompetitorsUi {
         });
     }
 
-    /// Every stream that has video in the loaded tier: tanks, healers, DPS,
-    /// then streams with no role, each in the order the server lists them.
+    /// Every stream that has video in the loaded tier: the team stream,
+    /// tanks, healers, DPS, then streams with no role, each in the officers'
+    /// order.
     fn streams(&self) -> Vec<String> {
         let mut names = self.listed_streams();
-        names.sort_by_key(|name| crate::profile::role_order(self.stream_role(name)));
+        let listed = self
+            .pulls
+            .as_ref()
+            .map(|(_, pulls, _)| pulls.povs.as_slice())
+            .unwrap_or_default();
+        names.sort_by_key(|name| {
+            (
+                self.stream_role(name).map_or(StreamRole::ALL.len(), |role| role as usize),
+                listed.iter().position(|(pov, _)| pov == name).unwrap_or(usize::MAX),
+            )
+        });
         names
     }
 
     /// The role officers gave a stream, for its icon.
-    fn stream_role(&self, name: &str) -> Option<crate::profile::RaidRole> {
+    fn stream_role(&self, name: &str) -> Option<StreamRole> {
         self.pulls
             .as_ref()
-            .and_then(|(_, pulls, _)| pulls.roles.get(name).copied())
+            .and_then(|(_, pulls, _)| pulls.povs.iter().find(|(pov, _)| pov == name))
+            .and_then(|(_, role)| *role)
     }
 
     fn listed_streams(&self) -> Vec<String> {
@@ -2911,14 +2952,14 @@ mod tests {
     }
 
     #[test]
-    fn the_stream_list_puts_tanks_then_healers_then_dps_first() {
+    fn the_stream_list_puts_the_team_then_tanks_healers_and_dps_first() {
         let mut body = json!({
             "guild": "liquid", "raid": "the-venomous-abyss", "difficulty": 5,
-            "povs": [{ "name": "Heals", "role": "healer" }, { "name": "Tank", "role": "tank" }, { "name": "Pew", "role": "dps" }],
+            "povs": [{ "name": "Heals", "role": "healer" }, { "name": "Tank", "role": "tank" }, { "name": "Pew", "role": "dps" }, { "name": "Echo", "role": "team" }],
             "bosses": [{ "encounter": 3492, "name": "Ula'tek", "pulls": [
                 { "id": 2, "startMs": 1_788_417_594_682_i64, "endMs": 1_788_417_703_682_i64, "kill": false, "percent": 85.42, "videos": [] } ] }]
         });
-        body["bosses"][0]["pulls"][0]["videos"] = json!(["None", "Pew", "Heals", "Tank"]
+        body["bosses"][0]["pulls"][0]["videos"] = json!(["None", "Pew", "Heals", "Tank", "Echo"]
             .iter()
             .enumerate()
             .map(|(number, pov)| json!({ "pov": pov, "provider": "twitch", "id": format!("26170000{number}"), "seconds": 10 }))
@@ -2930,8 +2971,8 @@ mod tests {
         };
         let key = ui.pulls_key().unwrap();
         ui.adopt_pulls(key, competitors::parse_pulls(&body).unwrap());
-        assert_eq!(ui.streams(), ["Tank", "Heals", "Pew", "None"]);
-        assert_eq!(ui.stream_role("Heals"), Some(crate::profile::RaidRole::Healer));
+        assert_eq!(ui.streams(), ["Echo", "Tank", "Heals", "Pew", "None"]);
+        assert_eq!(ui.stream_role("Heals"), Some(StreamRole::Healer));
         assert_eq!(ui.stream_role("None"), None);
     }
 

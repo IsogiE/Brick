@@ -2,8 +2,6 @@
 //! guild's notes on them. Videos are the guilds' public Twitch past broadcasts
 //! and YouTube live archives.
 
-use crate::profile::RaidRole;
-use std::collections::HashMap;
 use crate::boss_timeline::BossNotes;
 use crate::streams::{self, Error};
 use reqwest::Method;
@@ -217,8 +215,8 @@ pub struct Pulls {
     pub raid: String,
     pub difficulty: u64,
     pub bosses: Vec<Boss>,
-    /// The role officers gave each stream, by stream name.
-    pub roles: HashMap<String, RaidRole>,
+    /// Every stream in the officers' order, with the role they gave it.
+    pub povs: Vec<(String, Option<StreamRole>)>,
 }
 
 /// Streams a guild can hold; the server keeps the same limit.
@@ -227,21 +225,45 @@ pub const MAX_POVS: usize = 50;
 /// roles, so the server refuses their saves rather than lose the rest.
 const SETUP_FORMAT: u64 = 2;
 
-fn parse_role(value: &Value) -> Option<RaidRole> {
-    match value.as_str()? {
-        "tank" => Some(RaidRole::Tank),
-        "healer" => Some(RaidRole::Healer),
-        "dps" => Some(RaidRole::Dps),
-        _ => None,
+/// What officers call a stream: the guild's own team stream, or a player's
+/// role. Streams are listed in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StreamRole {
+    Team,
+    Tank,
+    Healer,
+    Dps,
+}
+
+impl StreamRole {
+    pub const ALL: [Self; 4] = [Self::Team, Self::Tank, Self::Healer, Self::Dps];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Team => "Team",
+            Self::Tank => "Tank",
+            Self::Healer => "Healer",
+            Self::Dps => "DPS",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Team => "team",
+            Self::Tank => "tank",
+            Self::Healer => "healer",
+            Self::Dps => "dps",
+        }
     }
 }
 
-fn role_name(role: RaidRole) -> &'static str {
-    match role {
-        RaidRole::Tank => "tank",
-        RaidRole::Healer => "healer",
-        RaidRole::Dps => "dps",
-    }
+fn parse_role(value: &Value) -> Option<StreamRole> {
+    let name = value.as_str()?;
+    StreamRole::ALL.into_iter().find(|role| role.name() == name)
+}
+
+fn role_name(role: StreamRole) -> &'static str {
+    role.name()
 }
 
 fn text(value: &Value, max: usize) -> Option<String> {
@@ -348,12 +370,12 @@ pub fn parse_pulls(body: &Value) -> Option<Pulls> {
         raid: slug(&body["raid"])?,
         difficulty: body["difficulty"].as_u64()?,
         bosses,
-        roles: body["povs"]
+        povs: body["povs"]
             .as_array()
             .into_iter()
             .flatten()
             .take(MAX_POVS)
-            .filter_map(|pov| Some((text(&pov["name"], 40)?, parse_role(&pov["role"])?)))
+            .filter_map(|pov| Some((text(&pov["name"], 40)?, parse_role(&pov["role"]))))
             .collect(),
     })
 }
@@ -365,7 +387,7 @@ pub struct Pov {
     pub twitch: String,
     pub youtube: String,
     /// Shown as an icon before the stream's name.
-    pub role: Option<RaidRole>,
+    pub role: Option<StreamRole>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -989,6 +1011,7 @@ mod tests {
                     1 => pov["role"] = json!("healer"),
                     2 => pov["role"] = json!("dps"),
                     3 => pov["role"] = json!("melee"),
+                    4 => pov["role"] = json!("team"),
                     _ => {}
                 }
                 pov
@@ -1001,7 +1024,7 @@ mod tests {
         assert_eq!(read.len(), 50);
         assert_eq!(
             read[..4].iter().map(|pov| pov.role).collect::<Vec<_>>(),
-            [Some(RaidRole::Tank), Some(RaidRole::Healer), Some(RaidRole::Dps), None]
+            [Some(StreamRole::Tank), Some(StreamRole::Healer), Some(StreamRole::Dps), None]
         );
         let sent = setup.to_json();
         assert_eq!(sent["format"], 2);
@@ -1009,16 +1032,20 @@ mod tests {
         assert_eq!(sent_povs.len(), 50);
         assert_eq!(sent_povs[1], json!({ "name": "Raider 1", "twitch": "raider_1", "role": "healer" }));
         assert_eq!(sent_povs[3], json!({ "name": "Raider 3", "twitch": "raider_3" }));
+        assert_eq!(read[4].role, Some(StreamRole::Team));
+        assert_eq!(sent_povs[4]["role"], "team");
     }
 
     #[test]
     fn pulls_carry_each_streams_role() {
         let mut body = answer();
-        body["povs"] = json!([{ "name": "Wexi", "role": "healer" }, { "name": "Stove", "role": "other" }]);
+        body["povs"] = json!([{ "name": "Wexi", "role": "healer" }, { "name": "Stove", "role": "other" }, { "name": "Echo", "role": "team" }]);
         let pulls = parse_pulls(&body).unwrap();
-        assert_eq!(pulls.roles.get("Wexi"), Some(&RaidRole::Healer));
-        assert_eq!(pulls.roles.len(), 1);
-        assert!(parse_pulls(&answer()).unwrap().roles.is_empty());
+        assert_eq!(
+            pulls.povs,
+            [("Wexi".into(), Some(StreamRole::Healer)), ("Stove".into(), None), ("Echo".into(), Some(StreamRole::Team))]
+        );
+        assert!(parse_pulls(&answer()).unwrap().povs.is_empty());
     }
 
     #[test]
