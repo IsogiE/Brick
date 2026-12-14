@@ -1,16 +1,16 @@
 {
   "schema": 1,
-  "version": "2.54.4",
+  "version": "2.54.5",
   "distribution": "ubuntu-24.04",
   "architecture": "amd64",
-  "tag": "runtime-webkitgtk-2.54.4-ubuntu24.04-amd64-r1",
-  "fileName": "brick-webkitgtk-2.54.4-ubuntu24.04-amd64.tar.xz",
-  "url": "https://github.com/IsogiE/Brick-Releases/releases/download/runtime-webkitgtk-2.54.4-ubuntu24.04-amd64-r1/brick-webkitgtk-2.54.4-ubuntu24.04-amd64.tar.xz",
-  "sha256": "75851d50b02bf5bbe2c40072952a5bcec6e56a486b9a64bc3d4809c5b13d46a8",
-  "bytes": 44929700,
+  "tag": "runtime-webkitgtk-2.54.5-ubuntu24.04-amd64-r1",
+  "fileName": "brick-webkitgtk-2.54.5-ubuntu24.04-amd64.tar.xz",
+  "url": "https://github.com/IsogiE/Brick-Releases/releases/download/runtime-webkitgtk-2.54.5-ubuntu24.04-amd64-r1/brick-webkitgtk-2.54.5-ubuntu24.04-amd64.tar.xz",
+  "sha256": "7d30d008122bb765a4a5ea2abd24fa05c652907ffd336f8cd260d654ea2b0b58",
+  "bytes": 44931740,
   "source": {
-    "url": "https://webkitgtk.org/releases/webkitgtk-2.54.4.tar.xz",
-    "sha256": "de57254e61b024d60f2a17455c7bcee50722a118f2b623afa0ad42ad1d2c0b6d"
+    "url": "https://webkitgtk.org/releases/webkitgtk-2.54.5.tar.xz",
+    "sha256": "006a84c92c71a7f168d4dce7db8b3cbe7bd92fe6cb5c87565cdbfd56aedbd7b1"
   },
   "dependencies": [
     "libabsl20220623t64:amd64",
