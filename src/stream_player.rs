@@ -45,6 +45,19 @@ fn clock_script(origin: &str) -> String {
     )
 }
 
+/// TwitchNoSub's worker patch for the one VOD the Brick player page opened.
+fn twitch_vod_script(origin: &str) -> String {
+    include_str!("stream_player/twitch_vod.js")
+        .replace(
+            "__BRICK_WRAPPER_ORIGIN__",
+            &serde_json::to_string(origin).unwrap(),
+        )
+        .replace(
+            "__BRICK_TWITCH_VOD_WORKER__",
+            &serde_json::to_string(include_str!("stream_player/twitch_vod_worker.js")).unwrap(),
+        )
+}
+
 const WRAPPER_LOAD_TIMEOUT: Duration = Duration::from_secs(25);
 const COMMAND_RETRY_AFTER: Duration = Duration::from_secs(4);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -399,10 +412,15 @@ impl StreamPlayer {
                 }
             });
 
-        let builder = builder.with_initialization_script_for_main_only(
-            clock_script(&player_url.origin().ascii_serialization()),
-            false,
-        );
+        let builder = builder
+            .with_initialization_script_for_main_only(
+                clock_script(&player_url.origin().ascii_serialization()),
+                false,
+            )
+            .with_initialization_script_for_main_only(
+                twitch_vod_script(&player_url.origin().ascii_serialization()),
+                false,
+            );
 
         let builder = if let Some(preferences) = &preferences {
             let (relay, capture) = preferences.scripts(&player_url.origin().ascii_serialization());
@@ -1998,6 +2016,14 @@ pub fn pump_events() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn twitch_vod_script_fills_its_placeholders() {
+        let script = twitch_vod_script("https://brick.example");
+        assert!(!script.contains("__BRICK_"));
+        assert!(script.contains("const wrapperOrigin = \"https://brick.example\";"));
+        assert!(script.contains("brickAllowsVod(url)"));
+    }
 
     #[test]
     fn youtube_settings_can_open_change_and_close_with_trusted_fragment_navigation() {
