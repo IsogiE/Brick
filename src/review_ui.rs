@@ -484,7 +484,7 @@ impl ReviewUi {
     }
 
     pub(crate) fn recording_match(&self, stream: &Stream) -> Option<(u64, Result<bool, ()>)> {
-        if self.work.is_some() || self.key != pov_key(stream) || self.last_attempt.is_none() {
+        if self.work.is_some() || !is_pov_key(&self.key, stream) || self.last_attempt.is_none() {
             return None;
         }
         if !self.connected || self.notice.is_some() {
@@ -597,7 +597,7 @@ impl ReviewUi {
         });
         let known = self.review.as_ref().filter(|review| {
             review.replay.provider == candidate.provider
-                && (pov_key(candidate) == self.key
+                && (is_pov_key(&self.key, candidate)
                     || video_id == Some(review.replay.video_id.as_str()))
         });
         if let Some(review) = known.filter(|r| r.has_precise_timing(pull)) {
@@ -769,13 +769,12 @@ impl ReviewUi {
         } else {
             Duration::from_secs(60)
         };
-        let key = stream.map(pov_key).unwrap_or_default();
         let mut changed = false;
-        if self.key != key {
+        if !stream.map_or(self.key.is_empty(), |stream| is_pov_key(&self.key, stream)) {
             self.content = Default::default();
 
             self.cancel_read();
-            self.key = key;
+            self.key = stream.map(pov_key).unwrap_or_default();
             self.review = None;
             self.recording_match_status = None;
             self.replay_coverage = None;
@@ -2015,7 +2014,7 @@ impl ReviewUi {
                             self.comparison_context().is_some()
                                 && available.iter().any(|index| {
                                     let candidate = &povs[*index];
-                                    pov_key(candidate) != pov_key(stream)
+                                    !same_pov(candidate, stream)
                                         && (candidate.recording_id.is_some()
                                             || candidate.status == Status::Live)
                                 }),
@@ -3713,14 +3712,67 @@ struct PovMenuState {
     covered: Option<Vec<bool>>,
 }
 
-fn pov_key(stream: &Stream) -> String {
-    format!(
+/// Whether `write` produces exactly `text`, without building what it writes.
+/// Identity keys are compared on every tick and for every row of a menu; this
+/// is `text == format!(..)` with nothing allocated.
+pub(crate) fn writes_exactly(
+    text: &str,
+    write: impl FnOnce(&mut dyn std::fmt::Write) -> std::fmt::Result,
+) -> bool {
+    struct Rest<'a>(&'a str);
+    impl std::fmt::Write for Rest<'_> {
+        fn write_str(&mut self, part: &str) -> std::fmt::Result {
+            self.0 = self.0.strip_prefix(part).ok_or(std::fmt::Error)?;
+            Ok(())
+        }
+    }
+    let mut rest = Rest(text);
+    write(&mut rest).is_ok() && rest.0.is_empty()
+}
+
+fn write_pov_key(out: &mut dyn std::fmt::Write, stream: &Stream) -> std::fmt::Result {
+    write!(
+        out,
         "{}:{}:{}:{}",
         stream.user_id,
         stream.provider.key(),
         stream.channel_id,
         stream.recording_id.as_deref().unwrap_or("")
     )
+}
+
+fn pov_key(stream: &Stream) -> String {
+    let mut key = String::new();
+    // Writing to a `String` cannot fail.
+    let _ = write_pov_key(&mut key, stream);
+    key
+}
+
+/// `key == pov_key(stream)` without building the stream's key.
+fn is_pov_key(key: &str, stream: &Stream) -> bool {
+    writes_exactly(key, |out| write_pov_key(out, stream))
+}
+
+/// `pov_key(a) == pov_key(b)`, building a key only if a part holds a colon.
+fn same_pov(a: &Stream, b: &Stream) -> bool {
+    fn parts(stream: &Stream) -> [&str; 4] {
+        [
+            stream.user_id.as_str(),
+            stream.provider.key(),
+            stream.channel_id.as_str(),
+            stream.recording_id.as_deref().unwrap_or(""),
+        ]
+    }
+    let (left, right) = (parts(a), parts(b));
+    if left == right {
+        return true;
+    }
+    // With no colon inside a part, a key splits back into its four parts in
+    // one way only, so different parts make different keys.
+    if left.iter().chain(&right).all(|part| !part.contains(':')) {
+        return false;
+    }
+    is_pov_key(&pov_key(a), b)
 }
 
 /// Match the protected replay mapper's pull-start rule, then check the actual
@@ -3740,7 +3792,7 @@ pub(crate) fn recording_covers_moment(range: (i64, i64), pull_start_ms: i64, at_
 }
 
 fn pov_unavailable(stream: &Stream, current: &Stream) -> Option<&'static str> {
-    if pov_key(stream) == pov_key(current) {
+    if same_pov(stream, current) {
         return None;
     }
     if stream.recording_id.is_some() {
@@ -3791,7 +3843,14 @@ fn draw_pov_selector(
     let was_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
     if !was_open {
         menu.search.clear();
-        menu.cursor = Some(pov_key(current));
+        // The menu is closed on nearly every paint: keep the cursor it has.
+        if !menu
+            .cursor
+            .as_deref()
+            .is_some_and(|cursor| is_pov_key(cursor, current))
+        {
+            menu.cursor = Some(pov_key(current));
+        }
     }
     if povs.is_empty() && was_open {
         egui::Popup::close_id(ui.ctx(), popup_id);
@@ -3884,7 +3943,7 @@ fn draw_pov_selector(
                 || !rows.iter().any(|(_, pov)| {
                     menu.cursor
                         .as_ref()
-                        .is_some_and(|cursor| cursor == &pov_key(pov))
+                        .is_some_and(|cursor| is_pov_key(cursor, pov))
                 })
             {
                 menu.cursor = available.first().map(|index| pov_key(rows[*index].1));
@@ -3893,7 +3952,7 @@ fn draw_pov_selector(
                 let previous = available.iter().position(|index| {
                     menu.cursor
                         .as_ref()
-                        .is_some_and(|cursor| cursor == &pov_key(rows[*index].1))
+                        .is_some_and(|cursor| is_pov_key(cursor, rows[*index].1))
                 });
                 let next = if let Some(last) = boundary {
                     if last {
@@ -3944,7 +4003,7 @@ fn draw_pov_selector(
                     .position(|(_, pov)| {
                         menu.cursor
                             .as_ref()
-                            .is_some_and(|cursor| cursor == &pov_key(pov))
+                            .is_some_and(|cursor| is_pov_key(cursor, pov))
                     })
                     .unwrap_or(0);
                 scroll = scroll.vertical_scroll_offset(
@@ -3954,7 +4013,7 @@ fn draw_pov_selector(
             scroll.show_rows(ui, row_height, rows.len(), |ui, range| {
                 for index in range {
                     let (source_index, pov) = rows[index];
-                    let watching = pov_key(pov) == pov_key(current);
+                    let watching = same_pov(pov, current);
                     let unavailable = pov_unavailable(pov, current);
                     let enabled = unavailable.is_none();
                     let row = ui
@@ -3966,7 +4025,7 @@ fn draw_pov_selector(
                             let highlighted = menu
                                 .cursor
                                 .as_ref()
-                                .is_some_and(|cursor| cursor == &pov_key(pov));
+                                .is_some_and(|cursor| is_pov_key(cursor, pov));
                             if watching || response.hovered() || response.has_focus() || highlighted
                             {
                                 ui.painter().rect_filled(
@@ -4063,7 +4122,7 @@ fn draw_pov_selector(
                             && menu
                                 .cursor
                                 .as_ref()
-                                .is_some_and(|cursor| cursor == &pov_key(pov)))
+                                .is_some_and(|cursor| is_pov_key(cursor, pov)))
                     {
                         if !watching {
                             chosen = Some(source_index);
@@ -5940,6 +5999,69 @@ mod tests {
         let mut peer = ui.metadata_peer();
         peer.key = pov_key(&stream);
         assert_eq!(fail(&mut peer, throttled), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn pov_keys_compare_in_place_exactly_as_built_keys_do() {
+        let (_, _, stream) = fixture();
+        let mut streams = vec![stream.clone()];
+        for change in [
+            (|s| s.user_id.push('1')) as fn(&mut Stream),
+            |s| s.user_id.clear(),
+            |s| s.provider = Provider::Twitch,
+            |s| s.channel_id.push('x'),
+            |s| s.channel_id.clear(),
+            |s| s.recording_id = Some(String::new()),
+            |s| s.recording_id = Some("123".into()),
+            |s| s.recording_id = Some("1234".into()),
+            // Not part of a key.
+            |s| s.name.push('x'),
+            // Colons that move between parts can build equal keys.
+            |s| {
+                s.user_id = "a:youtube:b".into();
+                s.channel_id = "c".into()
+            },
+            |s| {
+                s.user_id = "a".into();
+                s.channel_id = "b:youtube:c".into()
+            },
+            |s| {
+                s.user_id = "a".into();
+                s.channel_id = "b".into();
+                s.recording_id = Some("c:d".into())
+            },
+            |s| {
+                s.user_id = "a".into();
+                s.channel_id = "b:c".into();
+                s.recording_id = Some("d".into())
+            },
+        ] {
+            let mut changed = stream.clone();
+            change(&mut changed);
+            streams.push(changed);
+        }
+        let mut equal = 0;
+        for left in &streams {
+            let key = pov_key(left);
+            for text in [key.as_str(), &key[1..], &key[..key.len() - 1], ""] {
+                for right in &streams {
+                    assert_eq!(is_pov_key(text, right), text == pov_key(right), "{text}");
+                }
+            }
+            assert!(!is_pov_key(&format!("{key}:"), left));
+            for right in &streams {
+                let expected = key == pov_key(right);
+                assert_eq!(same_pov(left, right), expected, "{key}");
+                equal += usize::from(expected);
+            }
+        }
+        // Each stream equals itself. The original, its renamed copy and its
+        // copy with an empty recording ID share a key, as does each colon pair.
+        assert_eq!(equal, streams.len() + 6 + 2 + 2);
+        assert!(writes_exactly("", |_| Ok(())));
+        assert!(!writes_exactly("a", |_| Ok(())));
+        assert!(writes_exactly("ab1", |out| write!(out, "a{}{}", "b", 1)));
+        assert!(!writes_exactly("ab", |out| write!(out, "a{}{}", "b", 1)));
     }
 
     #[test]

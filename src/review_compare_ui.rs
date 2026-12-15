@@ -786,8 +786,7 @@ impl Comparison {
         pull: &Pull,
         now: Instant,
     ) -> Result<(), String> {
-        let key = context_key(primary_review, pull);
-        if key != self.primary_key {
+        if !is_context_key(&self.primary_key, primary_review, pull) {
             let previous = self
                 .primary_pull
                 .as_ref()
@@ -812,7 +811,7 @@ impl Comparison {
                 self.controller = None;
                 self.clock_versions = None;
             }
-            self.primary_key = key;
+            self.primary_key = context_key(primary_review, pull);
             self.primary_pull = Some(pull.clone());
         }
         let Some(secondary_review) = self.metadata.comparison_metadata() else {
@@ -1134,8 +1133,13 @@ fn covers_moment(review: &Review, selected: &Pull, at_ms: i64) -> bool {
         .is_some()
 }
 
-fn context_key(review: &Review, pull: &Pull) -> String {
-    format!(
+fn write_context_key(
+    out: &mut dyn std::fmt::Write,
+    review: &Review,
+    pull: &Pull,
+) -> std::fmt::Result {
+    write!(
+        out,
         "{}:{}:{}:{}:{}:{}:{}",
         review.replay.provider.label(),
         review.replay.video_id,
@@ -1145,6 +1149,19 @@ fn context_key(review: &Review, pull: &Pull) -> String {
         pull.start_ms,
         pull.end_ms,
     )
+}
+
+fn context_key(review: &Review, pull: &Pull) -> String {
+    let mut key = String::new();
+    // Writing to a `String` cannot fail.
+    let _ = write_context_key(&mut key, review, pull);
+    key
+}
+
+/// `key == context_key(review, pull)` without building the key: the clocks
+/// are refreshed on every tick, and the context almost never changes.
+fn is_context_key(key: &str, review: &Review, pull: &Pull) -> bool {
+    crate::review_ui::writes_exactly(key, |out| write_context_key(out, review, pull))
 }
 
 fn stream_key(stream: &Stream) -> String {
@@ -1316,6 +1333,44 @@ mod tests {
         let video = clock.video_seconds(at_ms).unwrap();
         assert!((video - 261.081).abs() < 0.00001);
         assert_eq!(clock.encounter_ms(video), Some(at_ms));
+    }
+
+    #[test]
+    fn context_keys_compare_in_place_exactly_as_built_keys_do() {
+        let (reviews, pull) = timing_reviews();
+        let mut contexts = vec![(reviews[0].clone(), pull.clone())];
+        for change in [
+            (|r, _| r.replay.video_id.push('x')) as fn(&mut Review, &mut Pull),
+            |r, _| r.replay.broadcast_id.push('x'),
+            |r, _| r.replay.provider = crate::streams::Provider::Twitch,
+            |_, p| p.report.push('x'),
+            |_, p| p.id += 1,
+            |_, p| p.id = p.id * 10 + 1,
+            |_, p| p.start_ms += 1,
+            |_, p| p.end_ms -= 1,
+            |_, p| p.start_ms = -p.start_ms,
+            // Not part of the context.
+            |r, _| r.replay.available_seconds += 1,
+            |_, p| p.name.push('x'),
+        ] {
+            let (mut review, mut pull) = (reviews[0].clone(), pull.clone());
+            change(&mut review, &mut pull);
+            contexts.push((review, pull));
+        }
+        let mut equal = 0;
+        for (review, pull) in &contexts {
+            let key = context_key(review, pull);
+            assert!(!is_context_key("", review, pull));
+            assert!(!is_context_key(&key[1..], review, pull));
+            assert!(!is_context_key(&key[..key.len() - 1], review, pull));
+            assert!(!is_context_key(&format!("{key}0"), review, pull));
+            for (other_review, other_pull) in &contexts {
+                let expected = key == context_key(other_review, other_pull);
+                assert_eq!(is_context_key(&key, other_review, other_pull), expected);
+                equal += usize::from(expected);
+            }
+        }
+        assert_eq!(equal, contexts.len() + 3 * 2);
     }
 
     #[test]
