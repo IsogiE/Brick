@@ -6542,8 +6542,9 @@ mod tests {
         assert_eq!(equal, streams.len() + 6 + 2 + 2);
         assert!(writes_exactly("", |_| Ok(())));
         assert!(!writes_exactly("a", |_| Ok(())));
-        assert!(writes_exactly("ab1", |out| write!(out, "a{}{}", "b", 1)));
-        assert!(!writes_exactly("ab", |out| write!(out, "a{}{}", "b", 1)));
+        let (part, number) = ("b", 1);
+        assert!(writes_exactly("ab1", |out| write!(out, "a{part}{number}")));
+        assert!(!writes_exactly("ab", |out| write!(out, "a{part}{number}")));
     }
 
     #[test]

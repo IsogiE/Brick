@@ -976,8 +976,10 @@ mod tests {
             (clocks[0].0.auth_epoch, true),
             clocks.clone(),
         );
-        let mut samples = crate::content_alignment::sampling::Snapshot::default();
-        samples.planned = Some(clocks[0].0.clone());
+        let samples = crate::content_alignment::sampling::Snapshot {
+            planned: Some(clocks[0].0.clone()),
+            ..Default::default()
+        };
         cache.set_samples(&stream, samples.clone());
         let same = |left: Option<Entry>, right: Option<Entry>| match (left, right) {
             (Some(left), Some(right)) => {
