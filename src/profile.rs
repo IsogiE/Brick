@@ -387,7 +387,7 @@ impl ProfileUi {
     /// The Battle.net row: sign in to import the account's characters, or the
     /// linked BattleTag with its characters, a resync and an unlink.
     fn draw_battlenet(&mut self, ui: &mut egui::Ui) {
-        let Some(value) = self.value.clone() else {
+        let Some(value) = self.value.as_ref() else {
             return;
         };
         if !value.battlenet_available && value.battlenet.is_none() {
@@ -399,9 +399,12 @@ impl ProfileUi {
             return;
         }
         ui.add_space(6.0);
-        if let Some(cancel) = self.link_cancel.clone() {
+        if let Some(cancel) = &self.link_cancel {
             ui.horizontal(|ui| {
-                ui.spinner();
+                // The worker wakes egui when the sign-in ends, so the wait
+                // needs no animation and no frames of its own.
+                let size = ui.spacing().interact_size.y;
+                crate::ui::busy_indicator(ui, size, crate::ui::info_accent());
                 ui.label("Waiting for Battle.net in your browser…");
                 if ui.button("Cancel").clicked() {
                     cancel.store(true, Ordering::Relaxed);
@@ -410,6 +413,9 @@ impl ProfileUi {
             return;
         }
         let busy = self.busy();
+        // Clicks start their work once the profile is no longer borrowed.
+        let mut sign_in = false;
+        let mut unlink = false;
         match &value.battlenet {
             Some(link) => {
                 ui.horizontal(|ui| {
@@ -431,10 +437,10 @@ impl ProfileUi {
                         .on_hover_text("Import the account's characters again after a rename, transfer or new character.")
                         .clicked()
                     {
-                        self.start_link(ui.ctx());
+                        sign_in = true;
                     }
                     if ui.add_enabled(!busy, egui::Button::new("Unlink")).clicked() {
-                        self.start(ui.ctx(), Operation::Unlink);
+                        unlink = true;
                     }
                 });
                 egui::CollapsingHeader::new(egui::RichText::new("Characters").small())
@@ -450,7 +456,7 @@ impl ProfileUi {
                     .add_enabled(!busy, egui::Button::new("Sign in with Battle.net"))
                     .clicked()
                 {
-                    self.start_link(ui.ctx());
+                    sign_in = true;
                 }
                 ui.label(
                     egui::RichText::new(
@@ -460,6 +466,12 @@ impl ProfileUi {
                     .small(),
                 );
             }
+        }
+        if sign_in {
+            self.start_link(ui.ctx());
+        }
+        if unlink {
+            self.start(ui.ctx(), Operation::Unlink);
         }
     }
 
@@ -733,6 +745,44 @@ mod tests {
         .unwrap();
         assert!(!profile.tick(&egui::Context::default(), Some(&user()), true));
         assert!(profile.link_cancel.is_none() && !profile.busy() && !profile.saving);
+    }
+
+    #[test]
+    fn waiting_for_battlenet_asks_for_no_frames_of_its_own() {
+        let ctx = egui::Context::default();
+        let (_tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut profile = ProfileUi {
+            user_id: "123".into(),
+            value: Some(Profile {
+                available: true,
+                battlenet_available: true,
+                ..Profile::default()
+            }),
+            pending: Some(rx),
+            saving: true,
+            link_cancel: Some(cancel.clone()),
+            last_fetch: Some(Instant::now()),
+            ..ProfileUi::default()
+        };
+        let mut delay = Duration::ZERO;
+        let mut waiting = false;
+        for _ in 0..5 {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                profile.draw_battlenet(ui);
+            });
+            delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            waiting = output.shapes.iter().any(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => {
+                    text.galley.text() == "Waiting for Battle.net in your browser…"
+                }
+                _ => false,
+            });
+        }
+        // The worker's own wake-up ends the wait; until then the row is still.
+        assert!(waiting);
+        assert_eq!(delay, Duration::MAX);
+        assert!(profile.link_cancel.is_some() && !cancel.load(Ordering::Relaxed));
     }
 
     fn user() -> AuthorizedUser {
