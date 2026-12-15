@@ -23,7 +23,9 @@ const REFRESH: Duration = Duration::from_secs(60 * 60);
 #[derive(Default)]
 pub(crate) struct Filter {
     queued: VecDeque<RecordingCheck>,
-    pending: Option<RecordingCheck>,
+    /// The check being matched, with its recording as the stream the peer
+    /// reads: built once here, not on every tick while the match is pending.
+    pending: Option<(RecordingCheck, Stream)>,
     submission: Option<mpsc::Receiver<Result<(), String>>>,
     cancel: Arc<AtomicBool>,
     epoch: Option<u64>,
@@ -83,17 +85,16 @@ impl Filter {
             }
         }
         if !active {
-            if let Some(check) = self.pending.take() {
+            if let Some((check, _)) = self.pending.take() {
                 self.queued.push_front(check);
             }
             peer.tick(ctx, None);
             return;
         }
-        if let Some(check) = &self.pending {
-            let stream = check.vod.as_stream();
-            peer.tick_recording_match(ctx, &stream);
-            if let Some((epoch, result)) = peer.recording_match(&stream) {
-                let check = self.pending.take().unwrap();
+        if let Some((_, stream)) = &self.pending {
+            peer.tick_recording_match(ctx, stream);
+            if let Some((epoch, result)) = peer.recording_match(stream) {
+                let (check, _) = self.pending.take().unwrap();
                 if let Ok(has_raid) = result {
                     if self.epoch.is_none_or(|current| current == epoch)
                         && eligible(&check.vod, snapshot)
@@ -133,8 +134,9 @@ impl Filter {
                 continue;
             }
             self.batch += 1;
-            peer.tick_recording_match(ctx, &check.vod.as_stream());
-            self.pending = Some(check);
+            let stream = check.vod.as_stream();
+            peer.tick_recording_match(ctx, &stream);
+            self.pending = Some((check, stream));
             break;
         }
     }
