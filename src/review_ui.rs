@@ -719,7 +719,7 @@ impl ReviewUi {
         if !self.active || !self.comparing || !seconds.is_finite() {
             return;
         }
-        if self.pull.as_ref().map(pull_key) != selected.as_ref().map(pull_key) {
+        if !same_pull_choice(self.pull.as_ref(), selected.as_ref()) {
             self.cancel_read();
 
             self.pull = selected;
@@ -1308,8 +1308,8 @@ impl ReviewUi {
                             failure.kind == *kind && Instant::now() >= failure.retry_at
                         }))
             });
-        if let Some((pull, kind)) = self.pull.clone().zip(missing).filter(|_| self.active) {
-            Some(Action::Events(pull, kind))
+        if let Some((pull, kind)) = self.pull.as_ref().zip(missing).filter(|_| self.active) {
+            Some(Action::Events(pull.clone(), kind))
         } else if let Some(action) = self.next_content_action() {
             Some(action)
         } else if self
@@ -3179,7 +3179,7 @@ impl ReviewUi {
         if range.precise
             || range.broadcast_id != review.replay.broadcast_id
             || range.video_id != review.replay.video_id
-            || pull_key(&range.pull) != pull_key(pull)
+            || !same_pull(&range.pull, pull)
             || range.pull.start_ms != pull.start_ms
             || range.pull.end_ms != pull.end_ms
             || review.content_alignment(pull).is_none()
@@ -3205,7 +3205,7 @@ impl ReviewUi {
         if let Some(range) = self.playback_range.as_ref().filter(|range| {
             range.broadcast_id == review.replay.broadcast_id
                 && range.video_id == review.replay.video_id
-                && pull_key(&range.pull) == pull_key(pull)
+                && same_pull(&range.pull, pull)
                 && range.pull.start_ms == pull.start_ms
                 && range.pull.end_ms == pull.end_ms
         }) {
@@ -3295,7 +3295,7 @@ impl ReviewUi {
                 && self
                     .pull
                     .as_ref()
-                    .is_some_and(|current| pull_key(current) == pull_key(pull))
+                    .is_some_and(|current| same_pull(current, pull))
             {
                 self.active_playback_range()
                     .map_or_else(|| pull_video_start(review, pull), |range| range.0)
@@ -3330,7 +3330,7 @@ impl ReviewUi {
                     .flatten()
             })
             .cloned();
-        let changed = self.pull.as_ref().map(pull_key) != selected.as_ref().map(pull_key);
+        let changed = !same_pull_choice(self.pull.as_ref(), selected.as_ref());
         if changed || provider_seek {
             self.playback_range = None;
         }
@@ -4611,6 +4611,14 @@ fn pull_key(pull: &Pull) -> String {
 /// no colon, so two keys are equal exactly when both of their parts are.
 fn same_pull(a: &Pull, b: &Pull) -> bool {
     a.id == b.id && a.report == b.report
+}
+/// `a.map(pull_key) == b.map(pull_key)`, likewise without building a key.
+fn same_pull_choice(a: Option<&Pull>, b: Option<&Pull>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => same_pull(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 fn clock(seconds: f64) -> String {
     let s = seconds.max(0.0) as u64;
@@ -6441,6 +6449,38 @@ mod tests {
         other.events = events.into();
         assert_view_matches_scans(&mut other, 7);
         assert!(ui.event_view(7).deaths.is_empty());
+    }
+
+    #[test]
+    fn pulls_compare_by_parts_exactly_as_their_built_keys_do() {
+        let (_, template, _) = fixture();
+        let mut pulls = Vec::new();
+        for report in ["abc", "abc:1", "abc:", "", ":", "1", "abc:1:2"] {
+            for id in [0, 1, 2, 12, u64::MAX] {
+                let mut pull = template.clone();
+                pull.report = report.into();
+                pull.id = id;
+                pulls.push(pull);
+            }
+        }
+        // Not part of a key.
+        let mut renamed = pulls[0].clone();
+        renamed.name.push('x');
+        renamed.start_ms += 1;
+        pulls.push(renamed);
+        let mut equal = 0;
+        for left in &pulls {
+            for right in &pulls {
+                let expected = pull_key(left) == pull_key(right);
+                assert_eq!(same_pull(left, right), expected);
+                assert_eq!(same_pull_choice(Some(left), Some(right)), expected);
+                equal += usize::from(expected);
+            }
+            assert!(!same_pull_choice(Some(left), None));
+            assert!(!same_pull_choice(None, Some(left)));
+        }
+        assert!(same_pull_choice(None, None));
+        assert_eq!(equal, pulls.len() + 2);
     }
 
     #[test]
