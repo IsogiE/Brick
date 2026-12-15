@@ -10,13 +10,14 @@ use time::{Date, Month, Weekday};
 use crate::{
     discord_auth,
     guild_ui::{
-        append, bar_button, clipped, control_row, get, line_color, single, text_at, CONTROL_HEIGHT,
+        append, bar_button, clipped, control_row, get, line_color, single, text_at, Answer,
+        CONTROL_HEIGHT,
     },
     presence::{self, Roster, RosterMember},
     profile::RaidRole,
     ui::{
-        busy_indicator, info_accent, muted_text, panel_background, panel_frame, primary_text,
-        roster_notice, secondary_text,
+        busy_indicator, hover_text_with, info_accent, muted_text, panel_background, panel_frame,
+        primary_text, roster_notice, secondary_text,
     },
 };
 
@@ -122,6 +123,8 @@ pub struct MemberAbsences {
 }
 
 impl AttendanceView {
+    /// The plain search that `Loaded::absences` answers from its lookup.
+    #[cfg(test)]
     fn absences(&self, user_id: &str) -> &[Absence] {
         self.members
             .iter()
@@ -130,11 +133,178 @@ impl AttendanceView {
     }
 }
 
+/// The server's view with a lookup by member. The view is private to this
+/// module and changes only in `new` and `set_member`, which both rebuild the
+/// lookup and take a new revision, so neither can fall behind the view.
+mod loaded {
+    use std::{
+        collections::HashMap,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use super::{Absence, AttendanceView, MemberAbsences};
+
+    static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+
+    pub(super) struct Loaded {
+        view: AttendanceView,
+        index: HashMap<String, usize>,
+        revision: u64,
+    }
+
+    impl Loaded {
+        pub(super) fn new(view: AttendanceView) -> Self {
+            let mut loaded = Self {
+                view,
+                index: HashMap::new(),
+                revision: 0,
+            };
+            loaded.changed();
+            loaded
+        }
+
+        pub(super) fn view(&self) -> &AttendanceView {
+            &self.view
+        }
+
+        /// A number no other view, and no earlier state of this one, has had.
+        pub(super) fn revision(&self) -> u64 {
+            self.revision
+        }
+
+        pub(super) fn absences(&self, user_id: &str) -> &[Absence] {
+            self.index
+                .get(user_id)
+                .and_then(|index| self.view.members.get(*index))
+                .map_or(&[][..], |member| member.absences.as_slice())
+        }
+
+        /// Replaces one member's absences with what the server saved.
+        pub(super) fn set_member(&mut self, user_id: &str, absences: Vec<Absence>) {
+            self.view.members.retain(|member| member.user_id != user_id);
+            if !absences.is_empty() {
+                self.view.members.push(MemberAbsences {
+                    user_id: user_id.to_owned(),
+                    absences,
+                });
+            }
+            self.changed();
+        }
+
+        fn changed(&mut self) {
+            self.index.clear();
+            for (index, member) in self.view.members.iter().enumerate() {
+                // The first entry wins, as it does in a search from the front.
+                self.index.entry(member.user_id.clone()).or_insert(index);
+            }
+            self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+use loaded::Loaded;
+
+/// What the grid derives from the day, the view, your own edits and the
+/// roster. It holds everything it was built from and is rebuilt whenever any
+/// of that differs, so it never shows older data than the frame it is drawn in.
+struct Grid {
+    today: Date,
+    revision: u64,
+    own_id: String,
+    mine: Vec<Absence>,
+    members: Vec<String>,
+    days: Vec<Date>,
+    keys: Vec<String>,
+    raid: Vec<bool>,
+    totals: Vec<(usize, usize)>,
+}
+
+impl Grid {
+    fn build(
+        today: Date,
+        loaded: &Loaded,
+        own_id: &str,
+        mine: &[Absence],
+        members: &[&RosterMember],
+    ) -> Self {
+        let view = loaded.view();
+        let days = grid_days(today);
+        let keys: Vec<String> = days.iter().copied().map(format_date).collect();
+        let raid: Vec<bool> = days
+            .iter()
+            .zip(&keys)
+            .map(|(day, key)| match &view.raid_nights {
+                Some(nights) => nights.contains(key),
+                None => is_raid_night(&view.raid_days, *day),
+            })
+            .collect();
+        // Most members have no absences; they add nothing to any day.
+        let absent: Vec<&[Absence]> = members
+            .iter()
+            .map(|member| {
+                if member.user_id == own_id {
+                    mine
+                } else {
+                    loaded.absences(&member.user_id)
+                }
+            })
+            .filter(|absences| !absences.is_empty())
+            .collect();
+        let totals: Vec<(usize, usize)> = keys
+            .iter()
+            .map(|key| {
+                absent.iter().fold((0, 0), |(out, late), absences| {
+                    match first_absence(absences, key).map(|absence| absence.kind) {
+                        Some(Kind::Out) => (out + 1, late),
+                        Some(Kind::Late) => (out, late + 1),
+                        None => (out, late),
+                    }
+                })
+            })
+            .collect();
+        Self {
+            today,
+            revision: loaded.revision(),
+            own_id: own_id.to_owned(),
+            mine: mine.to_vec(),
+            members: members
+                .iter()
+                .map(|member| member.user_id.clone())
+                .collect(),
+            days,
+            keys,
+            raid,
+            totals,
+        }
+    }
+
+    /// True while everything `build` read is what it was.
+    fn current(
+        &self,
+        today: Date,
+        loaded: &Loaded,
+        own_id: &str,
+        mine: &[Absence],
+        members: &[&RosterMember],
+    ) -> bool {
+        self.today == today
+            && self.revision == loaded.revision()
+            && self.own_id == own_id
+            && self.mine == mine
+            && self.members.len() == members.len()
+            && self
+                .members
+                .iter()
+                .zip(members)
+                .all(|(id, member)| *id == member.user_id)
+    }
+}
+
 type Reply<T> = mpsc::Receiver<Result<T, String>>;
 
 #[derive(Default)]
 pub struct AttendanceUi {
-    view: Option<AttendanceView>,
+    view: Option<Loaded>,
+    grid: Option<Grid>,
     view_error: Option<String>,
     view_rx: Option<Reply<AttendanceView>>,
     last_fetch: Option<Instant>,
@@ -147,6 +317,16 @@ pub struct AttendanceUi {
 }
 
 impl AttendanceUi {
+    #[cfg(test)]
+    pub(crate) fn with_absences(view: AttendanceView, own_id: &str, mine: Vec<Absence>) -> Self {
+        Self {
+            view: Some(Loaded::new(view)),
+            own_id: own_id.to_owned(),
+            mine,
+            ..Self::default()
+        }
+    }
+
     /// One member's out and late dates; your own come from your edits.
     pub(crate) fn absences_of(&self, user_id: &str) -> &[Absence] {
         if user_id == self.own_id {
@@ -190,7 +370,7 @@ impl AttendanceUi {
         if let Some(rx) = &self.view_rx {
             match rx.try_recv() {
                 Ok(Ok(view)) => {
-                    self.view = Some(view);
+                    self.view = Some(Loaded::new(view));
                     self.view_error = None;
                     self.view_rx = None;
                 }
@@ -209,13 +389,7 @@ impl AttendanceUi {
             match rx.try_recv() {
                 Ok(Ok(saved)) => {
                     if let Some(view) = self.view.as_mut() {
-                        view.members.retain(|member| member.user_id != self.own_id);
-                        if !saved.is_empty() {
-                            view.members.push(MemberAbsences {
-                                user_id: self.own_id.clone(),
-                                absences: saved,
-                            });
-                        }
+                        view.set_member(&self.own_id, saved);
                     }
                     self.save_error = None;
                     self.save_rx = None;
@@ -234,8 +408,13 @@ impl AttendanceUi {
         let Some(changed) = self.dirty_at else {
             return;
         };
+        if self.save_rx.is_some() {
+            // The save in flight wakes egui when it ends; the next one starts
+            // from that frame, so nothing has to poll for it.
+            return;
+        }
         let waited = changed.elapsed();
-        if waited < SAVE_DELAY || self.save_rx.is_some() {
+        if waited < SAVE_DELAY {
             ctx.request_repaint_after(
                 SAVE_DELAY
                     .saturating_sub(waited)
@@ -245,12 +424,12 @@ impl AttendanceUi {
         }
         self.dirty_at = None;
         let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
+        let answer = Answer::new(tx, ctx);
         let own_id = self.own_id.clone();
         let absences = self.mine.clone();
         crate::guild::spawn(move || {
-            let _ = tx.send(save_absences(&own_id, &absences));
-            ctx.request_repaint();
+            let result = save_absences(&own_id, &absences);
+            answer.send(result);
         });
         self.save_rx = Some(rx);
     }
@@ -312,17 +491,17 @@ impl AttendanceUi {
                     roster_notice(ui, error);
                     ui.add_space(12.0);
                 }
-                let Some(view) = self.view.clone() else {
+                let Some(loaded) = self.view.as_ref() else {
                     if self.view_rx.is_some() {
                         busy_indicator(ui, 20.0, info_accent());
                     }
                     return;
                 };
-                if !view.available {
+                if !loaded.view().available {
                     roster_notice(ui, "Attendance is unavailable right now.");
                     return;
                 }
-                if self.draw_mine(ui, today) {
+                if draw_mine(ui, &mut self.mine, today) {
                     self.dirty_at = Some(Instant::now());
                     self.save_error = None;
                 }
@@ -333,70 +512,79 @@ impl AttendanceUi {
                 ui.add_space(14.0);
                 let members: Vec<&RosterMember> =
                     roster.officers.iter().chain(&roster.raiders).collect();
-                draw_grid(ui, &view, &members, own_id, &self.mine, today);
+                if !self
+                    .grid
+                    .as_ref()
+                    .is_some_and(|grid| grid.current(today, loaded, own_id, &self.mine, &members))
+                {
+                    self.grid = Some(Grid::build(today, loaded, own_id, &self.mine, &members));
+                }
+                if let Some(grid) = &self.grid {
+                    draw_grid(ui, grid, loaded, &members, own_id, &self.mine, today);
+                }
             });
         refresh
     }
+}
 
-    /// Your own out and late dates. Returns true when anything changed.
-    fn draw_mine(&mut self, ui: &mut egui::Ui, today: Date) -> bool {
-        let mut changed = false;
-        let mut remove = None;
-        panel_frame()
-            .inner_margin(egui::Margin::symmetric(16, 12))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), CONTROL_HEIGHT),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.label(
-                            RichText::new("Your absences")
-                                .size(15.0)
-                                .strong()
-                                .color(primary_text()),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let full = self.mine.len() >= MAX_ABSENCES;
-                            if ui
-                                .add_enabled_ui(!full, |ui| bar_button(ui, "+ Add"))
-                                .inner
-                                .clicked()
-                            {
-                                let day = format_date(today);
-                                self.mine.push(Absence {
-                                    kind: Kind::Out,
-                                    from: day.clone(),
-                                    to: day,
-                                    note: String::new(),
-                                });
-                                changed = true;
-                            }
-                        });
-                    },
-                );
-                if self.mine.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("None").color(muted_text()));
-                    return;
-                }
-                for (index, entry) in self.mine.iter_mut().enumerate() {
-                    ui.add_space(8.0);
-                    ui.push_id(index, |ui| {
-                        let (edited, removed) = absence_row(ui, entry, today);
-                        changed |= edited;
-                        if removed {
-                            remove = Some(index);
+/// Your own out and late dates. Returns true when anything changed.
+fn draw_mine(ui: &mut egui::Ui, mine: &mut Vec<Absence>, today: Date) -> bool {
+    let mut changed = false;
+    let mut remove = None;
+    panel_frame()
+        .inner_margin(egui::Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), CONTROL_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new("Your absences")
+                            .size(15.0)
+                            .strong()
+                            .color(primary_text()),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let full = mine.len() >= MAX_ABSENCES;
+                        if ui
+                            .add_enabled_ui(!full, |ui| bar_button(ui, "+ Add"))
+                            .inner
+                            .clicked()
+                        {
+                            let day = format_date(today);
+                            mine.push(Absence {
+                                kind: Kind::Out,
+                                from: day.clone(),
+                                to: day,
+                                note: String::new(),
+                            });
+                            changed = true;
                         }
                     });
-                }
-            });
-        if let Some(index) = remove {
-            self.mine.remove(index);
-            changed = true;
-        }
-        changed
+                },
+            );
+            if mine.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new("None").color(muted_text()));
+                return;
+            }
+            for (index, entry) in mine.iter_mut().enumerate() {
+                ui.add_space(8.0);
+                ui.push_id(index, |ui| {
+                    let (edited, removed) = absence_row(ui, entry, today);
+                    changed |= edited;
+                    if removed {
+                        remove = Some(index);
+                    }
+                });
+            }
+        });
+    if let Some(index) = remove {
+        mine.remove(index);
+        changed = true;
     }
+    changed
 }
 
 /// One editable absence: kind, from, to, note and remove. Returns (changed, removed).
@@ -706,16 +894,19 @@ pub(crate) fn grouped<'a>(members: &[&'a RosterMember]) -> Vec<Line<'a>> {
         ("DPS", Some(RaidRole::Dps)),
         ("NO ROLE", None),
     ] {
-        let group: Vec<&RosterMember> = members
-            .iter()
-            .copied()
-            .filter(|member| member.raid_role == role)
-            .collect();
-        if group.is_empty() {
-            continue;
-        }
+        let heading = lines.len();
         lines.push(Line::Group(label));
-        lines.extend(group.into_iter().map(Line::Member));
+        lines.extend(
+            members
+                .iter()
+                .copied()
+                .filter(|member| member.raid_role == role)
+                .map(Line::Member),
+        );
+        if lines.len() == heading + 1 {
+            // Nobody has this role: no heading either.
+            lines.pop();
+        }
     }
     lines
 }
@@ -747,6 +938,9 @@ pub(crate) fn first_absence<'a>(absences: &'a [Absence], day: &str) -> Option<&'
 /// Consecutive days that show the same absence, as (first, last, absence).
 fn runs<'a>(absences: &'a [Absence], keys: &[String]) -> Vec<(usize, usize, &'a Absence)> {
     let mut runs: Vec<(usize, usize, &Absence)> = Vec::new();
+    if absences.is_empty() {
+        return runs;
+    }
     for (index, key) in keys.iter().enumerate() {
         let Some(absence) = first_absence(absences, key) else {
             continue;
@@ -763,42 +957,28 @@ fn runs<'a>(absences: &'a [Absence], keys: &[String]) -> Vec<(usize, usize, &'a 
 
 fn draw_grid(
     ui: &mut egui::Ui,
-    view: &AttendanceView,
+    grid: &Grid,
+    loaded: &Loaded,
     members: &[&RosterMember],
     own_id: &str,
     mine: &[Absence],
     today: Date,
 ) {
-    let days = grid_days(today);
-    let keys: Vec<String> = days.iter().copied().map(format_date).collect();
-    let raid: Vec<bool> = days
-        .iter()
-        .zip(&keys)
-        .map(|(day, key)| match &view.raid_nights {
-            Some(nights) => nights.contains(key),
-            None => is_raid_night(&view.raid_days, *day),
-        })
-        .collect();
+    let Grid {
+        days,
+        keys,
+        raid,
+        totals,
+        ..
+    } = grid;
     let lines = grouped(members);
     let absences_of = |member: &RosterMember| -> &[Absence] {
         if member.user_id == own_id {
             mine
         } else {
-            view.absences(&member.user_id)
+            loaded.absences(&member.user_id)
         }
     };
-    let totals: Vec<(usize, usize)> = keys
-        .iter()
-        .map(|key| {
-            members.iter().fold((0, 0), |(out, late), member| {
-                match first_absence(absences_of(member), key).map(|absence| absence.kind) {
-                    Some(Kind::Out) => (out + 1, late),
-                    Some(Kind::Late) => (out, late + 1),
-                    None => (out, late),
-                }
-            })
-        })
-        .collect();
     let height: f32 = lines.iter().map(Line::height).sum();
     let mut pan_y = 0.0;
 
@@ -902,6 +1082,9 @@ fn draw_grid(
                             match line {
                                 Line::Header | Line::Summary => {}
                                 Line::Group(_) => {}
+                                // A row scrolled out of view paints nothing
+                                // and cannot be hovered: skip it.
+                                Line::Member(_) if !shows(ui, row) => {}
                                 Line::Member(member) => {
                                     if member.user_id == own_id {
                                         ui.painter().rect_filled(row, 0.0, OWN_ROW);
@@ -911,8 +1094,11 @@ fn draw_grid(
                                         row.top(),
                                         Stroke::new(1.0_f32, line_color()),
                                     );
-                                    for (first, last, absence) in runs(absences_of(member), &keys) {
+                                    for (first, last, absence) in runs(absences_of(member), keys) {
                                         let span = cell(first).union(cell(last));
+                                        if !shows(ui, span) {
+                                            continue;
+                                        }
                                         draw_absence(
                                             ui,
                                             span,
@@ -963,6 +1149,13 @@ fn draw_grid(
                             .ceil()
                             .max(0.0) as usize;
                         for (index, day) in days.iter().enumerate() {
+                            // A column more than a day's width outside the
+                            // view has nothing that reaches into it.
+                            let near =
+                                cell(index, top, PINNED_HEIGHT).expand2(egui::vec2(DAY_WIDTH, 0.0));
+                            if !shows(ui, near) {
+                                continue;
+                            }
                             draw_day_header(
                                 ui,
                                 cell(index, top, HEADER_HEIGHT),
@@ -987,6 +1180,12 @@ fn draw_grid(
             egui::style::ScrollAnimation::none(),
         );
     }
+}
+
+/// Whether anything painted within `rect` can show. The margin is for what
+/// reaches past the rect itself: half a line's width and its anti-aliasing.
+pub(crate) fn shows(ui: &egui::Ui, rect: egui::Rect) -> bool {
+    ui.is_rect_visible(rect.expand(2.0))
 }
 
 pub(crate) fn draw_name_cell(ui: &egui::Ui, rect: egui::Rect, line: &Line, own_id: &str) {
@@ -1015,14 +1214,19 @@ pub(crate) fn draw_name_cell(ui: &egui::Ui, rect: egui::Rect, line: &Line, own_i
             );
         }
         Line::Member(member) => {
-            if member.user_id == own_id {
-                ui.painter().rect_filled(rect, 0.0, OWN_ROW);
+            let visible = shows(ui, rect);
+            if visible {
+                if member.user_id == own_id {
+                    ui.painter().rect_filled(rect, 0.0, OWN_ROW);
+                }
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.top(),
+                    Stroke::new(1.0_f32, line_color()),
+                );
             }
-            ui.painter().hline(
-                rect.x_range(),
-                rect.top(),
-                Stroke::new(1.0_f32, line_color()),
-            );
+            // Also for a row scrolled out of view, so its picture is loaded
+            // by the time it scrolls in.
             let center = egui::pos2(rect.left() + 16.0, y);
             crate::avatars::draw(
                 ui,
@@ -1032,6 +1236,9 @@ pub(crate) fn draw_name_cell(ui: &egui::Ui, rect: egui::Rect, line: &Line, own_i
                 12.0,
                 10.0,
             );
+            if !visible {
+                return;
+            }
             let galley = clipped(
                 ui,
                 single(&member.name, 13.0, primary_text()),
@@ -1147,17 +1354,18 @@ fn draw_absence(
         ui.painter()
             .galley(egui::pos2(rect.left() + 6.0, y), galley, color);
     }
-    let dates = match (parse_date(&absence.from), parse_date(&absence.to)) {
-        (Some(from), Some(to)) if from == to => short_date(from),
-        (Some(from), Some(to)) => format!("{} – {}", short_date(from), short_date(to)),
-        _ => String::new(),
-    };
     if rect.center().y < hidden_above {
         return;
     }
     let id = ui.id().with(("absence", user_id, span.left() as i32));
-    ui.interact(rect, id, egui::Sense::hover())
-        .on_hover_text(format!("{text}\n{dates}"));
+    hover_text_with(ui.interact(rect, id, egui::Sense::hover()), || {
+        let dates = match (parse_date(&absence.from), parse_date(&absence.to)) {
+            (Some(from), Some(to)) if from == to => short_date(from),
+            (Some(from), Some(to)) => format!("{} – {}", short_date(from), short_date(to)),
+            _ => String::new(),
+        };
+        format!("{text}\n{dates}")
+    });
 }
 
 fn fetch_absences(access: &crate::guild::Access) -> Result<AttendanceView, String> {
@@ -1368,6 +1576,195 @@ mod tests {
         );
         assert!(first_absence(&absences, "2026-11-13").is_none());
         assert_eq!(absences[1].cell(), "Out · Holiday");
+    }
+
+    fn absence(kind: Kind, from: &str, to: &str) -> Absence {
+        Absence {
+            kind,
+            from: from.into(),
+            to: to.into(),
+            note: String::new(),
+        }
+    }
+
+    fn view(members: &[(&str, Vec<Absence>)]) -> AttendanceView {
+        AttendanceView {
+            available: true,
+            raid_days: vec!["wed".into()],
+            raid_nights: None,
+            members: members
+                .iter()
+                .map(|(user_id, absences)| MemberAbsences {
+                    user_id: (*user_id).into(),
+                    absences: absences.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn member(user_id: &str, raid_role: Option<RaidRole>) -> RosterMember {
+        RosterMember {
+            user_id: user_id.into(),
+            name: format!("Member {user_id}"),
+            avatar: None,
+            raid_role,
+            role: "raider".into(),
+            online: false,
+            last_seen_at: None,
+            app_version: None,
+            platform: None,
+        }
+    }
+
+    #[test]
+    fn the_lookup_answers_as_a_search_from_the_front() {
+        let raw = view(&[
+            ("1", vec![absence(Kind::Out, "2026-11-05", "2026-11-06")]),
+            ("2", vec![]),
+            // A repeated member: the first entry is the one that counts.
+            ("1", vec![absence(Kind::Late, "2026-11-07", "2026-11-07")]),
+            ("3", vec![absence(Kind::Late, "2026-11-05", "2026-11-05")]),
+        ]);
+        let mut loaded = Loaded::new(raw.clone());
+        for id in ["1", "2", "3", "4", ""] {
+            assert_eq!(loaded.absences(id), raw.absences(id), "member {id}");
+        }
+
+        // A save moves the member to the end, or drops them when nothing is left.
+        let before = loaded.revision();
+        let saved = vec![absence(Kind::Out, "2026-11-10", "2026-11-10")];
+        loaded.set_member("2", saved.clone());
+        assert_ne!(loaded.revision(), before);
+        assert_eq!(loaded.absences("2"), saved.as_slice());
+        assert_eq!(loaded.absences("3"), raw.absences("3"));
+        let before = loaded.revision();
+        loaded.set_member("1", Vec::new());
+        assert_ne!(loaded.revision(), before);
+        assert!(loaded.absences("1").is_empty());
+        for id in ["1", "2", "3", "4"] {
+            assert_eq!(
+                loaded.absences(id),
+                loaded.view().absences(id),
+                "member {id}"
+            );
+        }
+        assert_ne!(
+            Loaded::new(raw.clone()).revision(),
+            Loaded::new(raw).revision()
+        );
+    }
+
+    #[test]
+    fn the_grid_counts_every_member_and_is_rebuilt_when_anything_changes() {
+        let today = day("2026-11-04");
+        let mut loaded = Loaded::new(view(&[
+            ("1", vec![absence(Kind::Out, "2026-11-05", "2026-11-06")]),
+            ("2", vec![absence(Kind::Late, "2026-11-05", "2026-11-05")]),
+            // Not on the roster: never counted.
+            ("9", vec![absence(Kind::Out, "2026-11-05", "2026-11-05")]),
+            // Your own entry on the server gives way to your edits.
+            ("me", vec![absence(Kind::Out, "2026-11-04", "2026-11-04")]),
+        ]));
+        let roster = [member("1", None), member("2", None), member("me", None)];
+        let members: Vec<&RosterMember> = roster.iter().collect();
+        let mine = vec![
+            absence(Kind::Late, "2026-11-06", "2026-11-06"),
+            absence(Kind::Out, "2026-11-06", "2026-11-06"),
+        ];
+
+        let grid = Grid::build(today, &loaded, "me", &mine, &members);
+        assert_eq!(grid.days, grid_days(today));
+        assert_eq!(grid.keys.len(), 84);
+        assert_eq!(grid.keys[1], "2026-11-05");
+        assert_eq!(&grid.totals[..4], &[(0, 0), (1, 1), (2, 0), (0, 0)]);
+        // Wednesdays are the raid nights here.
+        assert_eq!(
+            &grid.raid[..8],
+            &[true, false, false, false, false, false, false, true]
+        );
+        // The same totals as counting member by member, day by day.
+        for (key, total) in grid.keys.iter().zip(&grid.totals) {
+            let counted = members.iter().fold((0, 0), |(out, late), member| {
+                let absences = if member.user_id == "me" {
+                    mine.as_slice()
+                } else {
+                    loaded.view().absences(&member.user_id)
+                };
+                match first_absence(absences, key).map(|absence| absence.kind) {
+                    Some(Kind::Out) => (out + 1, late),
+                    Some(Kind::Late) => (out, late + 1),
+                    None => (out, late),
+                }
+            });
+            assert_eq!(*total, counted, "{key}");
+        }
+
+        assert!(grid.current(today, &loaded, "me", &mine, &members));
+        assert!(!grid.current(day("2026-11-05"), &loaded, "me", &mine, &members));
+        assert!(!grid.current(today, &loaded, "1", &mine, &members));
+        let mut edited = mine.clone();
+        edited[0].note = "20:00".into();
+        assert!(!grid.current(today, &loaded, "me", &edited, &members));
+        assert!(!grid.current(today, &loaded, "me", &mine[..1], &members));
+        assert!(!grid.current(today, &loaded, "me", &mine, &members[..2]));
+        let swapped = [members[1], members[0], members[2]];
+        assert!(!grid.current(today, &loaded, "me", &mine, &swapped));
+        loaded.set_member("2", Vec::new());
+        assert!(!grid.current(today, &loaded, "me", &mine, &members));
+        let rebuilt = Grid::build(today, &loaded, "me", &mine, &members);
+        assert_eq!(&rebuilt.totals[..4], &[(0, 0), (1, 0), (2, 0), (0, 0)]);
+    }
+
+    #[test]
+    fn roles_without_members_get_no_heading() {
+        let roster = [
+            member("1", Some(RaidRole::Dps)),
+            member("2", None),
+            member("3", Some(RaidRole::Tank)),
+            member("4", Some(RaidRole::Dps)),
+        ];
+        let members: Vec<&RosterMember> = roster.iter().collect();
+        let lines: Vec<String> = grouped(&members)
+            .iter()
+            .map(|line| match line {
+                Line::Header => "header".to_owned(),
+                Line::Summary => "summary".to_owned(),
+                Line::Group(label) => (*label).to_owned(),
+                Line::Member(member) => member.user_id.clone(),
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            ["header", "summary", "TANKS", "3", "DPS", "1", "4", "NO ROLE", "2"]
+        );
+        assert_eq!(grouped(&[]).len(), 2);
+    }
+
+    #[test]
+    fn a_save_in_flight_is_not_polled_for() {
+        let ctx = egui::Context::default();
+        let mut ui = AttendanceUi::default();
+        let (_tx, rx) = mpsc::channel();
+        ui.save_rx = Some(rx);
+        ui.dirty_at = Some(Instant::now());
+        let mut delay = Duration::ZERO;
+        for _ in 0..5 {
+            let output = ctx.run_ui(egui::RawInput::default(), |_| ui.poll(&ctx));
+            delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        // The worker wakes egui when the save ends; nothing else is scheduled.
+        assert_eq!(delay, Duration::MAX);
+        assert!(ui.save_rx.is_some());
+        assert!(ui.dirty_at.is_some());
+
+        // With no save in flight, an edit waits out its delay and no longer.
+        ui.save_rx = None;
+        ui.dirty_at = Some(Instant::now());
+        let output = ctx.run_ui(egui::RawInput::default(), |_| ui.poll(&ctx));
+        let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(delay <= SAVE_DELAY);
+        assert!(delay >= Duration::from_millis(100));
+        assert!(ui.dirty_at.is_some());
     }
 
     #[test]

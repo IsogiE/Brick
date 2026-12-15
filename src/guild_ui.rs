@@ -195,6 +195,40 @@ pub struct Sockets {
 
 type Reply<T> = mpsc::Receiver<Result<T, String>>;
 
+/// A worker's way to answer. It wakes egui once the answer is sent, and also
+/// when the worker ends without one (it never ran, or it panicked), in both
+/// cases after its end of the channel has closed. Whoever waits for the answer
+/// is woken for it and never has to poll.
+pub(crate) struct Answer<T> {
+    tx: Option<mpsc::Sender<T>>,
+    ctx: egui::Context,
+}
+
+impl<T> Answer<T> {
+    pub(crate) fn new(tx: mpsc::Sender<T>, ctx: &egui::Context) -> Self {
+        Self {
+            tx: Some(tx),
+            ctx: ctx.clone(),
+        }
+    }
+
+    pub(crate) fn send(mut self, value: T) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(value);
+        }
+        // Dropping `self` wakes egui.
+    }
+}
+
+impl<T> Drop for Answer<T> {
+    fn drop(&mut self) {
+        // Close the channel first: the frame this wakes must find the answer
+        // or the loss, not an open channel with nothing in it.
+        self.tx = None;
+        self.ctx.request_repaint();
+    }
+}
+
 struct Page {
     user_id: String,
     key: String,
@@ -2019,6 +2053,66 @@ fn gear_card(ui: &mut egui::Ui, item: &Gear, width: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_wakes_egui_once_its_channel_has_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let ctx = egui::Context::default();
+        // What the waiting side would find in the frame each wake-up asks for.
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let found = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel::<u8>();
+        let rx = std::sync::Mutex::new(rx);
+        ctx.set_request_repaint_callback({
+            let (wakes, found) = (Arc::clone(&wakes), Arc::clone(&found));
+            move |_| {
+                wakes.fetch_add(1, Ordering::SeqCst);
+                found.lock().unwrap().push(rx.lock().unwrap().try_recv());
+            }
+        });
+        // Frames until egui has nothing left to repaint for.
+        let settle = || {
+            for _ in 0..10 {
+                let output = ctx.run_ui(egui::RawInput::default(), |_| {});
+                if output.viewport_output[&egui::ViewportId::ROOT].repaint_delay == Duration::MAX {
+                    break;
+                }
+            }
+        };
+        settle();
+        let before = wakes.load(Ordering::SeqCst);
+
+        // A worker that never ran, or panicked: the loss is there to find.
+        drop(Answer::new(tx, &ctx));
+        assert_eq!(wakes.load(Ordering::SeqCst), before + 1);
+        assert_eq!(
+            found.lock().unwrap().last(),
+            Some(&Err(mpsc::TryRecvError::Disconnected))
+        );
+
+        // A worker that answered: the answer is there to find.
+        let (tx, rx) = mpsc::channel::<u8>();
+        let rx = std::sync::Mutex::new(rx);
+        ctx.set_request_repaint_callback({
+            let (wakes, found) = (Arc::clone(&wakes), Arc::clone(&found));
+            move |_| {
+                wakes.fetch_add(1, Ordering::SeqCst);
+                let rx = rx.lock().unwrap();
+                let mut found = found.lock().unwrap();
+                found.push(rx.try_recv());
+                found.push(rx.try_recv());
+            }
+        });
+        settle();
+        let before = wakes.load(Ordering::SeqCst);
+        Answer::new(tx, &ctx).send(7);
+        assert_eq!(wakes.load(Ordering::SeqCst), before + 1);
+        let found = found.lock().unwrap();
+        assert_eq!(
+            found[found.len() - 2..],
+            [Ok(7), Err(mpsc::TryRecvError::Disconnected)]
+        );
+    }
 
     fn view() -> CharactersView {
         serde_json::from_str(
