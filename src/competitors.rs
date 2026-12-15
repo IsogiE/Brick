@@ -141,6 +141,13 @@ impl Video {
     pub fn key(&self) -> String {
         format!("{}/{}", self.provider.name(), self.id)
     }
+
+    /// Whether `key` names this broadcast, without writing its key out.
+    pub fn is(&self, key: &str) -> bool {
+        key.strip_prefix(self.provider.name())
+            .and_then(|rest| rest.strip_prefix('/'))
+            == Some(self.id.as_str())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -511,12 +518,12 @@ impl Setup {
                     "{name} needs a name, realm and Raider.IO guild name."
                 ));
             }
-            if !ids.insert(guild.id.clone()) {
+            if !ids.insert(guild.id.as_str()) {
                 return Some(format!("{name} is listed twice."));
             }
             let mut names = std::collections::HashSet::new();
             for pov in &guild.povs {
-                if pov.name.trim().is_empty() || !names.insert(pov.name.trim().to_owned()) {
+                if pov.name.trim().is_empty() || !names.insert(pov.name.trim()) {
                     return Some(format!("Each of {name}'s streams needs its own name."));
                 }
                 let twitch = pov.twitch.trim();
@@ -890,6 +897,32 @@ mod tests {
                   "percent": 0, "phase": "P3", "week": 1080, "videos": [] }
             ]}]
         })
+    }
+
+    #[test]
+    fn a_video_knows_its_own_key() {
+        for (provider, id) in [
+            (Provider::Twitch, "2617"),
+            (Provider::Youtube, "dQw4w9WgXcQ"),
+        ] {
+            let video = Video {
+                pov: "Guild".into(),
+                provider,
+                id: id.into(),
+                seconds: 0,
+            };
+            assert!(video.is(&video.key()));
+            assert!(!video.is(&format!("{}x", video.key())));
+            assert!(!video.is(id));
+            assert!(!video.is(&format!("{}{id}", provider.name())));
+        }
+        let twitch = Video {
+            pov: "Guild".into(),
+            provider: Provider::Twitch,
+            id: "1".into(),
+            seconds: 0,
+        };
+        assert!(!twitch.is("youtube/1"));
     }
 
     #[test]
