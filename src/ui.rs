@@ -2300,9 +2300,9 @@ pub(crate) fn busy_indicator(ui: &mut egui::Ui, size: f32, color: Color32) {
 
 /// `Response::on_hover_text` for text that is only worth building while its
 /// tooltip shows. The tooltip is the one `on_hover_text` makes.
-pub(crate) fn hover_text_with(
+pub(crate) fn hover_text_with<T: Into<egui::WidgetText>>(
     response: egui::Response,
-    text: impl FnOnce() -> String,
+    text: impl FnOnce() -> T,
 ) -> egui::Response {
     response.on_hover_ui(|ui| {
         // As in egui's on_hover_text.
