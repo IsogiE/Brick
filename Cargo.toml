@@ -1,6 +1,6 @@
 [package]
 name = "brick"
-version = "0.8.27"
+version = "0.8.28"
 description = "Advance"
 authors = ["Advance Raid Tools"]
 license = "MIT"
