@@ -4298,6 +4298,11 @@ fn draw_pull_selector_sized(
 fn pull_key(pull: &Pull) -> String {
     format!("{}:{}", pull.report, pull.id)
 }
+/// `pull_key(a) == pull_key(b)` without building either key: a fight ID has
+/// no colon, so two keys are equal exactly when both of their parts are.
+fn same_pull(a: &Pull, b: &Pull) -> bool {
+    a.id == b.id && a.report == b.report
+}
 fn clock(seconds: f64) -> String {
     let s = seconds.max(0.0) as u64;
     format!("{}:{:02}", s / 60, s % 60)

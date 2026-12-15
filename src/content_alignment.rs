@@ -83,12 +83,48 @@ impl Key {
     pub fn duration(&self) -> f64 {
         (self.end_ms - self.start_ms) as f64 / 1000.0
     }
+    /// Whether this is the key `Key::new` builds now for the same account
+    /// epoch, where a growing recording may have grown since. This runs for
+    /// every pull while painting, so it compares in place and builds no key.
     pub fn matches(&self, replay: &Replay, pull: &Pull, capability: &Capability) -> bool {
-        let mut current = Self::new(replay, pull, capability, self.auth_epoch);
-        if self.growing && current.growing && current.available_seconds >= self.available_seconds {
-            current.available_seconds = self.available_seconds;
-        }
-        *self == current
+        // Name every field: a new one must be compared here too.
+        let Self {
+            provider,
+            video_id,
+            broadcast_id,
+            started_at,
+            timeline_revision,
+            available_seconds,
+            growing,
+            report,
+            pull_id,
+            encounter,
+            difficulty,
+            report_start_ms,
+            start_ms,
+            end_ms,
+            algorithm_revision,
+            guild_generation,
+            // `Key::new` would be given this key's own epoch.
+            auth_epoch: _,
+        } = self;
+        *pull_id == pull.id
+            && *start_ms == pull.start_ms
+            && *end_ms == pull.end_ms
+            && *encounter == pull.encounter
+            && *difficulty == pull.difficulty
+            && *report_start_ms == pull.report_start_ms
+            && *growing == replay.growing
+            && (*available_seconds == replay.available_seconds
+                || (*growing && replay.available_seconds >= *available_seconds))
+            && *report == pull.report
+            && *provider == replay.provider
+            && *video_id == replay.video_id
+            && *broadcast_id == replay.broadcast_id
+            && *started_at == replay.started_at
+            && *timeline_revision == replay.timeline_revision
+            && *algorithm_revision == capability.algorithm_revision
+            && *guild_generation == guild::request_generation()
     }
 }
 
@@ -198,9 +234,49 @@ pub(crate) struct DerivedTiming {
     /// Direct source alignment versions, scoped to their original report keys.
     pub sources: Vec<(Key, [u8; 32])>,
 }
+impl DerivedTiming {
+    fn same_state(&self, other: &Self) -> bool {
+        let Self {
+            proof,
+            evidence_hash,
+            sources,
+        } = self;
+        *proof == other.proof && *evidence_hash == other.evidence_hash && *sources == other.sources
+    }
+}
 impl Alignment {
     pub fn recording_timing(&self) -> bool {
         self.shared_clock || self.derived.is_some()
+    }
+    /// Whether two alignments are equal, field by field. A skipped
+    /// recalculation relies on this, so a new field must be compared here too.
+    pub fn same_state(&self, other: &Self) -> bool {
+        let Self {
+            key,
+            shared_clock,
+            needs_read,
+            derived,
+            result,
+            timeline,
+            signature_revision,
+            timeline_hash,
+            expires_at,
+        } = self;
+        *expires_at == other.expires_at
+            && *shared_clock == other.shared_clock
+            && *needs_read == other.needs_read
+            && *key == other.key
+            && *result == other.result
+            && *timeline == other.timeline
+            && *signature_revision == other.signature_revision
+            && *timeline_hash == other.timeline_hash
+            && match (derived, &other.derived) {
+                (None, None) => true,
+                (Some(ours), Some(theirs)) => {
+                    std::sync::Arc::ptr_eq(ours, theirs) || ours.same_state(theirs)
+                }
+                _ => false,
+            }
     }
     pub fn matches(&self, replay: &Replay, pull: &Pull, capability: &Capability) -> bool {
         self.key.matches(replay, pull, capability) && self.expires_at > now_ms()
@@ -896,6 +972,95 @@ pub(crate) fn test_set_timing(review: &mut crate::warcraftlogs::Review, pull: &P
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn in_place_key_match_equals_building_and_comparing_the_key() {
+        // The definition `matches` must keep: build the current key, let a
+        // growing recording have grown, and compare every field.
+        fn built(key: &Key, replay: &Replay, pull: &Pull, capability: &Capability) -> bool {
+            let mut current = Key::new(replay, pull, capability, key.auth_epoch);
+            if key.growing && current.growing && current.available_seconds >= key.available_seconds
+            {
+                current.available_seconds = key.available_seconds;
+            }
+            *key == current
+        }
+        let (replay, pull, capability, _) = test_ticket();
+        let mut replays = vec![replay.clone()];
+        for change in [
+            (|r| r.provider = streams::Provider::Twitch) as fn(&mut Replay),
+            |r| r.video_id.push('x'),
+            |r| r.broadcast_id.push('x'),
+            |r| r.started_at = "2026-01-01T00:00:00Z".into(),
+            |r| r.timeline_revision = None,
+            |r| r.timeline_revision = Some("e".repeat(64)),
+            |r| r.available_seconds += 1,
+            |r| r.available_seconds -= 1,
+            |r| r.growing = true,
+            |r| {
+                r.growing = true;
+                r.available_seconds += 1
+            },
+            |r| {
+                r.growing = true;
+                r.available_seconds -= 1
+            },
+        ] {
+            let mut changed = replay.clone();
+            change(&mut changed);
+            replays.push(changed);
+        }
+        let mut pulls = vec![pull.clone()];
+        for change in [
+            (|p| p.report.push('x')) as fn(&mut Pull),
+            |p| p.id += 1,
+            |p| p.encounter += 1,
+            |p| p.difficulty += 1,
+            |p| p.report_start_ms += 1,
+            |p| p.start_ms += 1,
+            |p| p.end_ms += 1,
+            // Not part of a key.
+            |p| p.name.push('x'),
+            |p| p.kill = !p.kill,
+        ] {
+            let mut changed = pull.clone();
+            change(&mut changed);
+            pulls.push(changed);
+        }
+        let mut other_algorithm = capability.clone();
+        other_algorithm.algorithm_revision = "f".repeat(64);
+        let mut other_schema = capability.clone();
+        other_schema.schema.push('x');
+        let capabilities = [capability.clone(), other_algorithm, other_schema];
+        let mut checked = 0;
+        let mut matched = 0;
+        // Keys made for every recording state, against every current state.
+        for made in &replays {
+            for epoch in [0, 7] {
+                let mut keys = vec![Key::new(made, &pull, &capability, epoch)];
+                let mut stale = keys[0].clone();
+                stale.guild_generation = stale.guild_generation.wrapping_add(1);
+                keys.push(stale);
+                for key in &keys {
+                    for replay in &replays {
+                        for pull in &pulls {
+                            for capability in &capabilities {
+                                let expected = built(key, replay, pull, capability);
+                                assert_eq!(
+                                    key.matches(replay, pull, capability),
+                                    expected,
+                                    "{key:?} against {pull:?}"
+                                );
+                                checked += 1;
+                                matched += usize::from(expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 5_000 && matched > 50 && matched < checked / 4);
+    }
+
     #[test]
     fn a_late_anchor_covers_earlier_and_new_live_pulls_without_a_new_measurement() {
         let (_, _, _, ticket) = test_ticket();

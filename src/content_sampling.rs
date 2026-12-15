@@ -1,10 +1,13 @@
 //! Sparse checks planned from the viewer's authenticated Warcraft Logs catalogue.
 use super::*;
-use crate::warcraftlogs::Review;
+use crate::warcraftlogs::{by_pull, Review};
 
 const LIVE_INTERVAL_MS: i64 = 2 * 60 * 60 * 1000;
 const MAX_SAMPLES: usize = 64;
 const MAX_FAILED_SAMPLES: usize = 3;
+/// A settled model is worked out again after this long even when nothing it
+/// reads is known to have changed.
+const SETTLED_MS: i64 = 1_000;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +19,62 @@ pub(crate) struct Plan {
     pub next: Option<Pull>,
     pub pending: Option<Ticket>,
     pub alignments: Vec<Alignment>,
+}
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has worked out a plan.
+    pub(crate) static PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// A model the sampler has nothing left to change: applying `samples` to
+/// `review` left the review exactly as it was. `apply_to` and `plan` read only
+/// these two, the account epoch, the guild generation and the clock, and they
+/// read the clock only to ask whether an expiry or a pull's end has passed.
+/// So until one of those changes, or the next such time arrives, running them
+/// again gives the same answer and the viewer can skip it while painting.
+pub(crate) struct Settled {
+    review: Review,
+    samples: Snapshot,
+    generation: u64,
+    /// The epoch `apply_to` ran with.
+    epoch: u64,
+    from_ms: i64,
+    until_ms: i64,
+    /// The key the plan wants next, with the epoch it was planned for.
+    wanted: Option<(u64, Option<Key>)>,
+}
+impl Settled {
+    fn holds(&self, samples: &Snapshot, review: &Review, now: i64) -> bool {
+        self.from_ms <= now
+            && now < self.until_ms
+            && self.generation == guild::request_generation()
+            && self.samples == *samples
+            && self.review.same_state(review)
+    }
+}
+/// The first time at or after `from` at which the clock alone can change what
+/// `apply_to` or `plan` decide: a ticket, a clock or a derived proof expires,
+/// or a pull of a growing recording ends.
+fn next_deadline(samples: &Snapshot, review: &Review, from: i64) -> i64 {
+    let tickets = samples.tickets.iter().map(|ticket| ticket.job.expires_at);
+    let clocks = review.content_timing.values().flat_map(|alignment| {
+        [
+            Some(alignment.expires_at),
+            alignment
+                .derived
+                .as_ref()
+                .map(|derived| derived.proof.expires_at),
+        ]
+        .into_iter()
+        .flatten()
+    });
+    let pulls = review.pull_candidates().map(|pull| pull.end_ms);
+    tickets
+        .chain(clocks)
+        .chain(pulls)
+        .filter(|at| *at >= from)
+        .min()
+        .unwrap_or(i64::MAX)
+        .min(from.saturating_add(SETTLED_MS))
 }
 fn same_pull(key: &Key, pull: &Pull) -> bool {
     key.report == pull.report
@@ -151,6 +210,81 @@ impl Snapshot {
             planned: self.planned.as_ref().and_then(rebind),
         }
     }
+    /// `apply_to`, skipped while `settled` shows it would change nothing.
+    pub fn settle(&self, settled: &mut Option<Settled>, review: &mut Review, epoch: u64) {
+        let now = now_ms();
+        if settled
+            .as_ref()
+            .is_some_and(|settled| settled.epoch == epoch && settled.holds(self, review, now))
+        {
+            return;
+        }
+        *settled = None;
+        let generation = guild::request_generation();
+        let before = review.clone();
+        self.apply_to(review, epoch);
+        // Only a run that changed nothing, under one guild generation and a
+        // clock that did not step back, says what the next run would do.
+        if before.same_state(review) && guild::request_generation() == generation && now_ms() >= now
+        {
+            *settled = Some(Settled {
+                until_ms: next_deadline(self, &before, now),
+                review: before,
+                samples: self.clone(),
+                generation,
+                epoch,
+                from_ms: now,
+                wanted: None,
+            });
+        }
+    }
+
+    /// The key `plan` wants measured next: its pending ticket, else its next
+    /// pull. Planned once for a settled model, and again when that ends.
+    pub fn wanted<'a>(
+        &self,
+        settled: &'a mut Option<Settled>,
+        review: &Review,
+        epoch: u64,
+    ) -> std::borrow::Cow<'a, Option<Key>> {
+        use std::borrow::Cow;
+        let now = now_ms();
+        if !settled
+            .as_ref()
+            .is_some_and(|settled| settled.holds(self, review, now))
+        {
+            *settled = None;
+        }
+        let Some(settled) = settled.as_mut() else {
+            return Cow::Owned(self.wanted_now(review, epoch));
+        };
+        let wanted = match settled.wanted.take() {
+            Some((planned, key)) if planned == epoch => key,
+            _ => {
+                let key = self.wanted_now(review, epoch);
+                let after = now_ms();
+                if after < now
+                    || after >= settled.until_ms
+                    || guild::request_generation() != settled.generation
+                {
+                    return Cow::Owned(key);
+                }
+                key
+            }
+        };
+        let (_, wanted) = settled.wanted.insert((epoch, wanted));
+        Cow::Borrowed(wanted)
+    }
+
+    fn wanted_now(&self, review: &Review, epoch: u64) -> Option<Key> {
+        let cap = review.content_capability.as_ref()?;
+        let plan = self.plan(review, epoch);
+        plan.pending.map(|ticket| ticket.key).or_else(|| {
+            plan.next
+                .map(|pull| Key::new(&review.replay, &pull, cap, epoch))
+        })
+    }
+
     /// Keep server clocks independent of this viewer's sparse sample tickets.
     /// A fresh conflicting measurement or confirmed missing range still takes precedence.
     pub fn apply_to(&self, review: &mut Review, epoch: u64) {
@@ -225,28 +359,42 @@ impl Snapshot {
         // Exact current measurements supersede local derivations immediately.
         // Agreeing direct server clocks retain their report-wide provenance.
         for alignment in measured {
-            let key = (alignment.key.report.clone(), alignment.key.pull_id);
-            if review
-                .content_timing
-                .get(&key)
-                .is_none_or(|old| old.derived.is_some())
+            if by_pull(
+                &review.content_timing,
+                &alignment.key.report,
+                alignment.key.pull_id,
+            )
+            .is_none_or(|old| old.derived.is_some())
             {
-                review.content_timing.insert(key, alignment);
+                review.content_timing.insert(
+                    (alignment.key.report.clone(), alignment.key.pull_id),
+                    alignment,
+                );
             }
         }
         review.prefer_verified_pulls();
         // Plan from the post-revocation model, so a completed target ticket is
         // usable in this update even when its previous derived clock was ready.
         for alignment in self.plan(review, epoch).alignments {
-            review
-                .content_timing
-                .entry((alignment.key.report.clone(), alignment.key.pull_id))
-                .or_insert(alignment);
+            if by_pull(
+                &review.content_timing,
+                &alignment.key.report,
+                alignment.key.pull_id,
+            )
+            .is_none()
+            {
+                review.content_timing.insert(
+                    (alignment.key.report.clone(), alignment.key.pull_id),
+                    alignment,
+                );
+            }
         }
         review.prefer_verified_pulls();
     }
 
     pub fn plan(&self, review: &Review, epoch: u64) -> Plan {
+        #[cfg(test)]
+        PLANS.with(|plans| plans.set(plans.get() + 1));
         let mut plan = Plan {
             next: None,
             pending: None,
@@ -651,6 +799,141 @@ mod tests {
         ticket
     }
 
+    /// Settles `review` under `saved`, retrying if this thread was stalled
+    /// for longer than a settled model is trusted.
+    fn settled(saved: &Snapshot, review: &mut Review) -> Settled {
+        for _ in 0..20 {
+            let mut memo = None;
+            saved.settle(&mut memo, review, 0);
+            saved.settle(&mut memo, review, 0);
+            if let Some(memo) = memo {
+                return memo;
+            }
+        }
+        panic!("the sample model never settled");
+    }
+    #[test]
+    fn a_settled_model_skips_the_plan_until_an_input_or_the_clock_changes_it() {
+        let mut review = review();
+        let mut saved = Snapshot::default();
+        saved.remember(ticket(&review, &review.pulls[0].clone(), 0.0));
+        let memo = settled(&saved, &mut review);
+        assert_eq!(memo.epoch, 0);
+        assert!(memo.until_ms > memo.from_ms && memo.until_ms <= memo.from_ms + SETTLED_MS);
+        // Only inside its window, and never when the clock stepped back.
+        assert!(memo.holds(&saved, &review, memo.from_ms));
+        assert!(memo.holds(&saved, &review, memo.until_ms - 1));
+        assert!(!memo.holds(&saved, &review, memo.until_ms));
+        assert!(!memo.holds(&saved, &review, memo.from_ms - 1));
+        // Another guild generation plans with other keys.
+        let stale = guild::request_generation().wrapping_add(1);
+        assert!(!guild::with_generation(stale, || memo.holds(
+            &saved,
+            &review,
+            memo.from_ms
+        )));
+
+        // While it holds, neither the model nor the wanted key is recalculated.
+        let wanted_fresh = saved.wanted_now(&review, 0);
+        let mut skipped = false;
+        for _ in 0..20 {
+            let mut memo = Some(settled(&saved, &mut review));
+            let first = saved.wanted(&mut memo, &review, 0).into_owned();
+            assert_eq!(first, wanted_fresh);
+            let before = PLANS.with(|plans| plans.get());
+            let unchanged = review.clone();
+            saved.settle(&mut memo, &mut review, 0);
+            let again = saved.wanted(&mut memo, &review, 0).into_owned();
+            assert_eq!(again, wanted_fresh);
+            assert!(review.same_state(&unchanged));
+            if PLANS.with(|plans| plans.get()) == before {
+                skipped = true;
+                break;
+            }
+        }
+        assert!(skipped, "a settled model was planned again");
+
+        // Every input the sampler reads ends the settled state.
+        let changes: [fn(&mut Snapshot, &mut Review); 12] = [
+            |_, review| review.pulls[3].end_ms += 1,
+            |_, review| review.pulls[3].friendly_players = Some(vec![7]),
+            |_, review| review.pulls.truncate(11),
+            |_, review| {
+                let hidden = review.pulls.pop().unwrap();
+                review.alternative_pulls.push(hidden)
+            },
+            |_, review| review.replay.available_seconds += 1,
+            |_, review| review.replay.growing = true,
+            |_, review| review.content_capability = None,
+            |_, review| {
+                review.complete_reports.insert("Other".into());
+            },
+            |_, review| review.content_timing.clear(),
+            |_, review| {
+                for alignment in review.content_timing.values_mut() {
+                    alignment.expires_at += 1
+                }
+            },
+            |saved, _| saved.planned = Some(saved.tickets[0].key.clone()),
+            |saved, _| saved.tickets[0].job.progress.completed_units += 1,
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let mut saved = saved.clone();
+            let mut review = review.clone();
+            let memo = settled(&saved, &mut review);
+            assert!(memo.holds(&saved, &review, memo.from_ms));
+            assert!(!review.content_timing.is_empty());
+            change(&mut saved, &mut review);
+            assert!(!memo.holds(&saved, &review, memo.from_ms), "change {index}");
+        }
+        // The epoch is part of both answers.
+        let mut memo = Some(settled(&saved, &mut review));
+        let before = PLANS.with(|plans| plans.get());
+        let other_epoch = saved.wanted(&mut memo, &review, 1).into_owned();
+        assert_eq!(other_epoch, saved.wanted_now(&review, 1));
+        saved.settle(&mut memo, &mut review, 1);
+        assert!(PLANS.with(|plans| plans.get()) > before + 1);
+    }
+    #[test]
+    fn a_settled_model_ends_at_the_first_expiry_or_pull_end_the_clock_can_reach() {
+        let mut review = review();
+        let mut saved = Snapshot::default();
+        saved.remember(ticket(&review, &review.pulls[0].clone(), 0.0));
+        saved.apply_to(&mut review, 0);
+        assert!(!review.content_timing.is_empty());
+        let from = now_ms();
+        // Nothing in reach: only the bounded lifetime ends it.
+        assert_eq!(next_deadline(&saved, &review, from), from + SETTLED_MS);
+        let mut expiring = saved.clone();
+        expiring.tickets[0].job.expires_at = from + 500;
+        assert_eq!(next_deadline(&expiring, &review, from), from + 500);
+        let mut ending = review.clone();
+        ending.alternative_pulls.push(ending.pulls[0].clone());
+        ending.alternative_pulls[0].end_ms = from + 300;
+        assert_eq!(next_deadline(&expiring, &ending, from), from + 300);
+        let mut clock = ending.clone();
+        clock.content_timing.values_mut().next().unwrap().expires_at = from + 100;
+        assert_eq!(next_deadline(&expiring, &clock, from), from + 100);
+        // A time that is due this very millisecond leaves no settled window.
+        clock.pulls[0].end_ms = from;
+        assert_eq!(next_deadline(&expiring, &clock, from), from);
+        // A derived proof expires on its own.
+        let (mut bridged, source, recording) = crate::warcraftlogs::prepared::bridge_fixture();
+        crate::warcraftlogs::prepared::apply_bridge_fixture(&mut bridged, &source, &recording);
+        let derived = bridged
+            .content_timing
+            .values()
+            .find_map(|alignment| alignment.derived.as_ref())
+            .expect("the bridge fixture derives a clock")
+            .proof
+            .expires_at;
+        assert_eq!(
+            next_deadline(&Snapshot::default(), &bridged, derived - 10),
+            derived
+        );
+        // Times already behind the clock cannot change the answer again.
+        assert_eq!(next_deadline(&saved, &review, i64::MAX - 5), i64::MAX);
+    }
     #[test]
     fn completed_target_measurement_supersedes_derived_timing_in_one_update() {
         for delta in [0.0, 5.0] {
