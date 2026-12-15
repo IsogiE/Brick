@@ -321,6 +321,9 @@ fn divider(ui: &mut egui::Ui, height: f32) {
 }
 
 const CONTROL_ROW: f32 = 30.0;
+/// About how tall every box in the setup's field rows is: text fields,
+/// dropdowns and buttons alike, so their edges line up.
+const FIELD_HEIGHT: f32 = CONTROL_ROW - 2.0;
 const SCRUB_ROW: f32 = 22.0;
 /// Field labels in the setup.
 const TEXT_SOFT: Color32 = Color32::from_rgb(183, 194, 208);
@@ -386,7 +389,10 @@ fn setup_lookups(setup: Option<&Setup>) -> Vec<competitors::Lookup> {
 fn found_label(ui: &mut egui::Ui, state: Option<&CheckState>, missing: &str) {
     match state {
         Some(CheckState::Done(Some(found))) => {
-            ui.horizontal(|ui| {
+            // One line of text tall, not as tall as the fields around it.
+            let line = ui.text_style_height(&egui::TextStyle::Body);
+            let size = egui::vec2(ui.available_width(), line);
+            ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 tick(ui, KILL);
                 ui.label(RichText::new(&found.name).color(KILL));
@@ -432,6 +438,25 @@ fn step(ui: &mut egui::Ui, number: u32, title: &str) {
         );
         ui.label(RichText::new(title).size(15.0).strong().color(TEXT));
     });
+}
+
+/// The space above and below a field's line of text that makes the field
+/// about `FIELD_HEIGHT` tall. TextEdit's `min_size` only widens it.
+fn field_margin(ui: &egui::Ui) -> i8 {
+    ((FIELD_HEIGHT - ui.text_style_height(&egui::TextStyle::Body)) / 2.0).round() as i8
+}
+
+/// How tall `field` makes a text field; dropdowns and buttons beside it are
+/// given the same height.
+fn field_height(ui: &egui::Ui) -> f32 {
+    ui.text_style_height(&egui::TextStyle::Body) + 2.0 * f32::from(field_margin(ui))
+}
+
+/// A one-line text field as tall as the dropdowns and buttons beside it,
+/// with its text centred in the box.
+fn field<'t>(ui: &egui::Ui, edit: egui::TextEdit<'t>) -> egui::TextEdit<'t> {
+    edit.margin(egui::Margin::symmetric(4, field_margin(ui)))
+        .vertical_align(egui::Align::Center)
 }
 
 /// A field with its label above it.
@@ -2203,10 +2228,11 @@ impl CompetitorsUi {
             );
             ui.add_space(6.0);
             let mut changed = false;
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().interact_size.y = field_height(ui);
                 labelled(ui, "Name raiders see", 200.0, |ui| {
                     ui.add(
-                        egui::TextEdit::singleline(&mut guild.name)
+                        field(ui, egui::TextEdit::singleline(&mut guild.name))
                             .desired_width(200.0)
                             .char_limit(40),
                     );
@@ -2231,7 +2257,7 @@ impl CompetitorsUi {
                 labelled(ui, "Realm", 180.0, |ui| {
                     changed |= ui
                         .add(
-                            egui::TextEdit::singleline(&mut guild.realm)
+                            field(ui, egui::TextEdit::singleline(&mut guild.realm))
                                 .desired_width(180.0)
                                 .char_limit(64),
                         )
@@ -2240,7 +2266,7 @@ impl CompetitorsUi {
                 labelled(ui, "Guild name on Raider.IO", 200.0, |ui| {
                     changed |= ui
                         .add(
-                            egui::TextEdit::singleline(&mut guild.guild)
+                            field(ui, egui::TextEdit::singleline(&mut guild.guild))
                                 .desired_width(200.0)
                                 .char_limit(40),
                         )
@@ -2281,7 +2307,19 @@ impl CompetitorsUi {
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().interact_size.y = field_height(ui);
+                            // Room for the "✓ found" line under the links in
+                            // every row, so rows keep one height with or
+                            // without it.
+                            let gap = ui.spacing().item_spacing.y;
+                            ui.set_min_height(
+                                ui.text_style_height(&egui::TextStyle::Small)
+                                    + gap
+                                    + field_height(ui)
+                                    + gap
+                                    + ui.text_style_height(&egui::TextStyle::Body),
+                            );
                             labelled(ui, "Role", 110.0, |ui| {
                                 role_dropdown(
                                     ui,
@@ -2291,7 +2329,7 @@ impl CompetitorsUi {
                             });
                             labelled(ui, "Stream name", 150.0, |ui| {
                                 ui.add(
-                                    egui::TextEdit::singleline(&mut pov.name)
+                                    field(ui, egui::TextEdit::singleline(&mut pov.name))
                                         .hint_text("Guild stream")
                                         .desired_width(150.0)
                                         .char_limit(40),
@@ -2300,7 +2338,7 @@ impl CompetitorsUi {
                             let wide = ((ui.available_width() - 110.0) / 2.0).max(160.0);
                             labelled(ui, "Twitch channel link", wide, |ui| {
                                 let edit = ui.add(
-                                    egui::TextEdit::singleline(&mut pov.twitch)
+                                    field(ui, egui::TextEdit::singleline(&mut pov.twitch))
                                         .hint_text("twitch.tv/teamliquid")
                                         .desired_width(wide),
                                 );
@@ -2319,7 +2357,7 @@ impl CompetitorsUi {
                             });
                             labelled(ui, "YouTube channel link (optional)", wide, |ui| {
                                 let edit = ui.add(
-                                    egui::TextEdit::singleline(&mut pov.youtube)
+                                    field(ui, egui::TextEdit::singleline(&mut pov.youtube))
                                         .hint_text("youtube.com/@TeamLiquidMMO")
                                         .desired_width(wide),
                                 );
@@ -2337,9 +2375,13 @@ impl CompetitorsUi {
                                     );
                                 }
                             });
-                            if ui.button("Remove").clicked() {
-                                remove_pov = Some(number);
-                            }
+                            // An empty label above it, so it sits level with
+                            // the fields rather than with their labels.
+                            labelled(ui, " ", 80.0, |ui| {
+                                if ui.button("Remove").clicked() {
+                                    remove_pov = Some(number);
+                                }
+                            });
                         });
                     });
                 ui.add_space(6.0);
@@ -3421,5 +3463,110 @@ mod tests {
         assert_eq!(format_sync(2500), "+2.5");
         assert_eq!(format_sync(-1000), "-1");
         assert_eq!(format_sync(0), "0");
+    }
+
+    /// Every text in the painted frame, with where it was drawn.
+    fn painted_text(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push((
+                        text.galley.text().to_owned(),
+                        egui::Rect::from_min_size(text.pos, text.galley.size()),
+                    ));
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn setup_stream_rows_line_up_like_the_guild_fields() {
+        let pov = |name: &str, twitch: &str| competitors::Pov {
+            name: name.into(),
+            twitch: twitch.into(),
+            youtube: String::new(),
+            role: Some(StreamRole::Tank),
+        };
+        let mut view = CompetitorsUi::default();
+        let mut setup = Setup::default();
+        setup.guilds.push(competitors::SetupGuild {
+            name: "Echo".into(),
+            region: "eu".into(),
+            realm: "tarren-mill".into(),
+            guild: "Echo".into(),
+            visible: true,
+            // The first stream's Twitch channel was found, the second has none.
+            povs: vec![pov("Meeres", "meerestv"), pov("Uggz", ""), pov("Hearth", "")],
+            ..Default::default()
+        });
+        view.setup = Some(setup);
+        view.checks.insert(
+            competitors::Lookup::Twitch("meerestv".into()),
+            CheckState::Done(Some(competitors::Found {
+                name: "MeeresTV".into(),
+                id: None,
+            })),
+        );
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1500.0, 1200.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = None;
+        for _ in 0..3 {
+            output = Some(ctx.run_ui(input(), |ui| {
+                let mut asks = Vec::new();
+                view.draw_setup_guild(ui, &mut asks);
+            }));
+        }
+        let texts = painted_text(&output.unwrap().shapes);
+        let all = |wanted: &str| -> Vec<egui::Rect> {
+            texts
+                .iter()
+                .filter(|(text, _)| text == wanted)
+                .map(|(_, rect)| *rect)
+                .collect()
+        };
+        let one = |wanted: &str| all(wanted)[0];
+
+        // Section 1: every label on one line, every box's text on one line.
+        let labels = ["Name raiders see", "Region", "Realm", "Guild name on Raider.IO"];
+        for label in labels {
+            assert!((one(label).top() - one("Name raiders see").top()).abs() < 0.5, "{label}");
+        }
+        let guild_row = one("tarren-mill").center().y;
+        assert!((one("EU").center().y - guild_row).abs() < 1.0);
+
+        // Section 2: the same, in each stream row, with the Remove button too.
+        let labels = ["Role", "Stream name", "Twitch channel link", "YouTube channel link (optional)"];
+        for label in labels {
+            assert_eq!(all(label).len(), 3, "{label}");
+            for (row, rect) in all(label).iter().enumerate() {
+                assert!((rect.top() - all("Role")[row].top()).abs() < 0.5, "{label} in row {row}");
+            }
+        }
+        let first_row = one("Meeres").center().y;
+        for text in ["Tank", "meerestv", "youtube.com/@TeamLiquidMMO", "Remove"] {
+            assert!((one(text).center().y - first_row).abs() < 1.0, "{text}");
+        }
+        // A row is as tall with the "✓ found" line under Twitch as without it.
+        let roles = all("Role");
+        let gaps = (roles[1].top() - roles[0].top(), roles[2].top() - roles[1].top());
+        assert!((gaps.0 - gaps.1).abs() < 0.5, "{gaps:?}");
+        // The boxes are as tall in both sections.
+        assert!(
+            (one("Meeres").center().y - roles[0].top() - (guild_row - one("Realm").top())).abs()
+                < 1.0
+        );
     }
 }
