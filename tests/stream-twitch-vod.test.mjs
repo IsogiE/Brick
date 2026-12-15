@@ -73,7 +73,7 @@ test('leaves usher refusals for any other VOD untouched', async () => {
   const net = workerFetch(await frame(), network());
   const answer = await net.fetch('https://usher.ttvnw.net/vod/v2/999.m3u8');
   assert.equal(answer.status, 403);
-  assert.ok(!net.requests.some(url => url.startsWith('https://gql.twitch.tv')));
+  assert.ok(!net.requests.some(url => new URL(url).origin === 'https://gql.twitch.tv'));
 });
 
 test('leaves allowed playlists that usher serves untouched', async () => {
