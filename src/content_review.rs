@@ -296,7 +296,7 @@ impl ReviewUi {
             self.content.failure = None;
             self.pull = None;
             self.playback = None;
-            self.events.clear();
+            self.events.edit().clear();
             self.requested_events.clear();
             self.loaded_events.clear();
             self.open_first_pull = false;
