@@ -909,13 +909,15 @@ impl Comparison {
                             };
                             let url =
                                 crate::streams_ui::player_url_for_playback(&url, Some(&playback));
-                            if self
+                            let _replaced = if self
                                 .player
                                 .as_ref()
                                 .is_some_and(|player| !player.can_reuse_for_url(&url))
                             {
-                                self.player = None;
-                            }
+                                self.player.take().map(StreamPlayer::standby)
+                            } else {
+                                None
+                            };
                             let result = if let Some(player) = &mut self.player {
                                 player.load_replay(ctx, &url, &token)
                             } else {
