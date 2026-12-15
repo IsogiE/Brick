@@ -289,6 +289,7 @@ impl Context {
             Some(environment) => builder.with_environment(environment),
             None => builder,
         };
+        let wait = super::super::windows_lifecycle::NestedWait::begin(owner);
         let view = builder
             .with_profile_name(&self.profile_name)
             .with_incognito(true)
@@ -303,6 +304,7 @@ impl Context {
             .with_additional_browser_args(super::super::WINDOWS_BROWSER_ARGS)
             .build(&native)
             .map_err(|_| "The private provider session could not start.")?;
+        drop(wait);
         protect_settings(&view)?;
         super::super::protect_windows_permissions(&view)?;
         let registration = self.register(&view)?;
@@ -809,6 +811,7 @@ impl Window {
         let navigation_window = Rc::downgrade(&native.0);
         let title_provider = provider.clone();
         let title_window = Rc::downgrade(&native.0);
+        let wait = super::super::windows_lifecycle::NestedWait::begin(owner);
         let view = WebViewBuilder::new()
             .with_environment(environment)
             .with_profile_name(&context.profile_name)
@@ -865,6 +868,7 @@ impl Window {
             })
             .build(&native)
             .map_err(|_| "The provider sign-in browser could not start.")?;
+        drop(wait);
         // This is deliberately not StreamPlayer: no bearer request, injected
         // scripts, native messaging, preferences, capture or host objects.
         protect_settings(&view)?;

@@ -1141,7 +1141,7 @@ impl CompetitorsUi {
                             && player.load_replay(ctx, &url, &token).is_ok()
                     });
                     if !reused {
-                        self.player = None;
+                        let _replaced = self.player.take().map(StreamPlayer::standby);
                         match StreamPlayer::new_with_sessions(
                             frame,
                             ctx,

@@ -2075,15 +2075,17 @@ impl StreamsUi {
                         // latest playback intent before constructing the player.
                         let url = player_url_for_playback(&url, self.review.playback());
                         self.preferences = preferences;
-                        if self.player_switch_pending
+                        let _replaced = if self.player_switch_pending
                             && self
                                 .player
                                 .as_ref()
                                 .is_some_and(|player| !player.can_reuse_for_url(&url))
                         {
-                            self.player = None;
                             self.player_switch_pending = false;
-                        }
+                            self.player.take().map(StreamPlayer::standby)
+                        } else {
+                            None
+                        };
                         if let Some(player) = &mut self.player {
                             if self.player_switch_pending {
                                 match player.load_replay(ctx, &url, &token) {

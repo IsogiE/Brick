@@ -762,6 +762,15 @@ impl StreamPlayer {
         self.occlusion.cover_for_fullscreen(covered);
     }
 
+    /// Hide and pause a player that is about to be replaced, and keep it until
+    /// its replacement exists. Closing a provider session's last view ends its
+    /// browser process, and a view built in that moment has to wait for it.
+    pub fn standby(mut self) -> Self {
+        let _ = self.command(PlaybackCommand::Pause);
+        self.set_visible(false);
+        self
+    }
+
     pub fn set_visible(&self, visible: bool) {
         if !visible {
             self.occlusion.cover_for_fullscreen(false);
