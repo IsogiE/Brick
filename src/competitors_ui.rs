@@ -11,7 +11,7 @@ use crate::stream_preferences::Preferences;
 use crate::stream_widgets::{ACCENT, MUTED, TEXT};
 use crate::streams::{self, Provider};
 use eframe::egui::{self, Color32, RichText};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -74,6 +74,100 @@ struct NotesKey {
     difficulty: u64,
 }
 
+/// What the list shows of one boss's pulls.
+#[derive(Debug, PartialEq)]
+struct BossView {
+    /// Whether each pull went lower than all before it.
+    bests: Vec<bool>,
+    nights: Vec<Night>,
+}
+
+/// A guild's pulls as loaded, with what the view shows of them worked out
+/// once. A raid holds thousands of pulls with a video per stream each, so
+/// this is shared and read in place, never copied or rescanned per frame.
+#[derive(Debug, PartialEq)]
+struct Loaded {
+    pulls: Pulls,
+    /// Every stream that has video in the tier, with its role: the guild
+    /// stream, tanks, healers, DPS, then streams with no role, each in the
+    /// officers' order.
+    streams: Vec<(String, Option<StreamRole>)>,
+    /// One per boss, in the order of `pulls.bosses`.
+    views: Vec<BossView>,
+}
+
+impl From<Pulls> for Loaded {
+    fn from(pulls: Pulls) -> Self {
+        let mut listed: HashMap<&str, (usize, Option<StreamRole>)> = HashMap::new();
+        for (place, (name, role)) in pulls.povs.iter().enumerate() {
+            listed.entry(name).or_insert((place, *role));
+        }
+        let mut seen = HashSet::new();
+        let mut streams = Vec::new();
+        for video in pulls
+            .bosses
+            .iter()
+            .flat_map(|boss| &boss.pulls)
+            .flat_map(|pull| &pull.videos)
+        {
+            if seen.insert(video.pov.as_str()) {
+                let (place, role) = listed
+                    .get(video.pov.as_str())
+                    .map_or((usize::MAX, None), |(place, role)| (*place, *role));
+                streams.push((place, video.pov.clone(), role));
+            }
+        }
+        streams.sort_by_key(|(place, _, role)| {
+            (
+                role.map_or(StreamRole::ALL.len(), |role| role as usize),
+                *place,
+            )
+        });
+        let views = pulls
+            .bosses
+            .iter()
+            .map(|boss| BossView {
+                bests: new_bests(&boss.pulls),
+                nights: nights(&boss.pulls),
+            })
+            .collect();
+        Self {
+            streams: streams
+                .into_iter()
+                .map(|(_, name, role)| (name, role))
+                .collect(),
+            views,
+            pulls,
+        }
+    }
+}
+
+impl std::ops::Deref for Loaded {
+    type Target = Pulls;
+    fn deref(&self) -> &Pulls {
+        &self.pulls
+    }
+}
+
+impl Loaded {
+    fn boss(&self, encounter: Option<u64>) -> Option<(usize, &Boss)> {
+        self.pulls
+            .bosses
+            .iter()
+            .enumerate()
+            .find(|(_, boss)| Some(boss.encounter) == encounter)
+    }
+
+    /// The pull with this id on this boss, and its place in the boss's pulls.
+    fn pull(&self, encounter: Option<u64>, id: Option<u64>) -> Option<(usize, &Pull)> {
+        let (_, boss) = self.boss(encounter)?;
+        boss.pulls
+            .iter()
+            .enumerate()
+            .find(|(_, pull)| Some(pull.id) == id)
+    }
+}
+
 struct Target {
     video: competitors::Video,
     seconds: f64,
@@ -81,22 +175,22 @@ struct Target {
 }
 
 pub struct CompetitorsUi {
-    overview: Option<Overview>,
+    overview: Option<Rc<Overview>>,
     overview_work: Option<Reply<Overview>>,
     overview_retry: Option<Instant>,
     tier: Option<String>,
     difficulty: u64,
     guild: Option<String>,
-    pulls: Option<(PullsKey, Pulls, Instant)>,
+    pulls: Option<(PullsKey, Rc<Loaded>, Instant)>,
     /// Every guild, raid and difficulty read this session, so switching back
     /// shows at once while a refresh runs.
-    pulls_cache: HashMap<PullsKey, (Pulls, Instant)>,
-    pulls_work: Option<(PullsKey, Reply<Pulls>)>,
+    pulls_cache: HashMap<PullsKey, (Rc<Loaded>, Instant)>,
+    pulls_work: Option<(PullsKey, Reply<Loaded>)>,
     pulls_retry: Option<(PullsKey, Instant)>,
     boss: Option<u64>,
     pull: Option<u64>,
     scroll_to: Option<usize>,
-    notes: Option<(NotesKey, BossNotes, Instant)>,
+    notes: Option<(NotesKey, Rc<BossNotes>, Instant)>,
     notes_work: Option<(NotesKey, Reply<BossNotes>, bool)>,
     notes_save: Option<BossNotes>,
     notes_error: Option<String>,
@@ -124,6 +218,8 @@ pub struct CompetitorsUi {
     guild_link: String,
     /// Guilds and channels officers typed, checked with the server.
     checks: HashMap<competitors::Lookup, CheckState>,
+    /// Checks in line, each with the moment it may start.
+    check_queue: VecDeque<(competitors::Lookup, Instant)>,
     setup_work: Option<(Reply<Setup>, bool)>,
     setup_error: Option<String>,
     // The broadcast player, shown only while this view is open.
@@ -175,6 +271,7 @@ impl Default for CompetitorsUi {
             setup_pick: 0,
             guild_link: String::new(),
             checks: HashMap::new(),
+            check_queue: VecDeque::new(),
             setup_work: None,
             setup_error: None,
             target: None,
@@ -229,10 +326,19 @@ const SCRUB_ROW: f32 = 22.0;
 const TEXT_SOFT: Color32 = Color32::from_rgb(183, 194, 208);
 
 enum CheckState {
-    Running(Reply<Option<competitors::Found>>),
+    /// In line, after this many failed tries.
+    Waiting(u8),
+    Running(Reply<Option<competitors::Found>>, u8),
     Done(Option<competitors::Found>),
     Failed,
 }
+
+/// Setup checks that run at once. The server reads Twitch and YouTube a few
+/// channels at a time, so more would only wait there.
+const CHECKS_AT_ONCE: usize = 4;
+/// How often one setup check is tried before it shows as failed.
+const CHECK_TRIES: u8 = 3;
+const CHECK_RETRY: Duration = Duration::from_secs(3);
 
 /// The officer's nudge for one pull on one stream recording.
 fn stream_sync(notes: &BossNotes, pull: &Pull, video: &Video) -> i64 {
@@ -289,7 +395,7 @@ fn found_label(ui: &mut egui::Ui, state: Option<&CheckState>, missing: &str) {
         Some(CheckState::Done(None)) => {
             ui.label(RichText::new(missing).color(ERROR));
         }
-        Some(CheckState::Running(_)) => {
+        Some(CheckState::Waiting(_) | CheckState::Running(..)) => {
             ui.label(RichText::new("Checking…").color(MUTED));
         }
         Some(CheckState::Failed) => {
@@ -677,21 +783,27 @@ impl CompetitorsUi {
         }
     }
 
+    /// The loaded pulls, to read while this view changes.
+    fn loaded(&self) -> Option<Rc<Loaded>> {
+        self.pulls.as_ref().map(|(_, loaded, _)| Rc::clone(loaded))
+    }
+
     fn selection(&self) -> Option<(&Pulls, &Boss)> {
-        let (_, pulls, _) = self.pulls.as_ref()?;
-        let boss = pulls
-            .bosses
-            .iter()
-            .find(|boss| Some(boss.encounter) == self.boss)?;
-        Some((pulls, boss))
+        let (_, loaded, _) = self.pulls.as_ref()?;
+        let (_, boss) = loaded.boss(self.boss)?;
+        Some((&loaded.pulls, boss))
     }
 
     fn selected_pull(&self) -> Option<(usize, &Pull)> {
-        let (_, boss) = self.selection()?;
-        boss.pulls
-            .iter()
-            .enumerate()
-            .find(|(_, pull)| Some(pull.id) == self.pull)
+        let (_, loaded, _) = self.pulls.as_ref()?;
+        loaded.pull(self.boss, self.pull)
+    }
+
+    /// Whether the open guild, raid and difficulty are the ones in `key`.
+    fn is_open(&self, key: &PullsKey) -> bool {
+        self.guild.as_ref() == Some(&key.guild)
+            && self.tier.as_ref() == Some(&key.raid)
+            && self.difficulty == key.difficulty
     }
 
     fn pulls_key(&self) -> Option<PullsKey> {
@@ -704,9 +816,10 @@ impl CompetitorsUi {
 
     /// The next pull the list shows, before (`-1`) or after (`1`) `index`.
     fn step(&self, index: usize, direction: isize) -> Option<usize> {
-        let (_, boss) = self.selection()?;
-        let bests = new_bests(&boss.pulls);
-        let keeps = |i: &usize| self.keeps(&boss.pulls, &bests, *i);
+        let (_, loaded, _) = self.pulls.as_ref()?;
+        let (at, boss) = loaded.boss(self.boss)?;
+        let bests = &loaded.views[at].bests;
+        let keeps = |i: &usize| self.keeps(&boss.pulls, bests, *i);
         if direction < 0 {
             (0..index).rev().find(keeps)
         } else {
@@ -762,7 +875,7 @@ impl CompetitorsUi {
                         self.guild = overview.guilds.first().map(|guild| guild.id.clone());
                         self.boss = None;
                     }
-                    self.overview = Some(overview);
+                    self.overview = Some(Rc::new(overview));
                     self.notice = None;
                 }
                 Err(error) => {
@@ -801,7 +914,7 @@ impl CompetitorsUi {
                         self.setup_pick = 0;
                         // Show what the saved guilds and channels are.
                         for lookup in setup_lookups(self.setup.as_ref()) {
-                            self.ask(ctx, lookup);
+                            self.ask(lookup, false);
                         }
                     }
                 }
@@ -816,7 +929,7 @@ impl CompetitorsUi {
                 }
             }
         }
-        self.poll_checks();
+        self.poll_checks(ctx);
         if self.setup_open
             && self.setup.is_none()
             && self.setup_work.is_none()
@@ -831,13 +944,15 @@ impl CompetitorsUi {
             if let Some(result) = take(&mut work) {
                 self.pulls_work = None;
                 match result {
-                    Ok(pulls) if Some(&key) == self.pulls_key().as_ref() => {
-                        self.pulls_cache.insert(key.clone(), (pulls.clone(), now));
+                    Ok(pulls) if self.is_open(&key) => {
+                        let pulls = Rc::new(pulls);
+                        self.pulls_cache
+                            .insert(key.clone(), (Rc::clone(&pulls), now));
                         self.adopt_pulls(key, pulls);
                         self.notice = None;
                     }
                     Ok(pulls) => {
-                        self.pulls_cache.insert(key, (pulls, now));
+                        self.pulls_cache.insert(key, (Rc::new(pulls), now));
                     }
                     Err(error) => {
                         self.notice = Some(error.message);
@@ -873,7 +988,10 @@ impl CompetitorsUi {
                 self.pulls_work = Some((
                     key,
                     spawn(ctx, move |access| {
+                        // The lists the view shows are worked out here, off
+                        // the thread that draws.
                         competitors::fetch_pulls(access, &guild, &raid, difficulty)
+                            .map(Loaded::from)
                     }),
                 ));
             }
@@ -893,12 +1011,12 @@ impl CompetitorsUi {
                             // top of what it saved.
                             queued.revision = notes.revision;
                             if let Some((_, shown, read)) = &mut self.notes {
-                                shown.revision = notes.revision;
+                                Rc::make_mut(shown).revision = notes.revision;
                                 *read = now;
                             }
                         } else if saving || self.notes_save.is_none() {
                             // A read never replaces an officer's unsaved edit.
-                            self.notes = Some((key, notes, now));
+                            self.notes = Some((key, Rc::new(notes), now));
                             self.notes_error = None;
                         }
                         if let Some(pull) = pull {
@@ -970,7 +1088,7 @@ impl CompetitorsUi {
         }
     }
 
-    fn adopt_pulls(&mut self, key: PullsKey, pulls: Pulls) {
+    fn adopt_pulls(&mut self, key: PullsKey, pulls: Rc<Loaded>) {
         let boss = self
             .boss
             .filter(|encounter| pulls.bosses.iter().any(|boss| boss.encounter == *encounter))
@@ -1013,28 +1131,30 @@ impl CompetitorsUi {
     }
 
     fn select(&mut self, index: usize, autoplay: bool) {
-        let Some(pull) = self
-            .selection()
+        let Some(loaded) = self.loaded() else {
+            return;
+        };
+        let Some(pull) = loaded
+            .boss(self.boss)
             .and_then(|(_, boss)| boss.pulls.get(index))
-            .cloned()
         else {
             return;
         };
         self.pull = Some(pull.id);
         self.scroll_to = Some(index);
         self.player_error = None;
-        self.seek_to(&pull, 0, autoplay);
+        self.seek_to(pull, 0, autoplay);
     }
 
     /// Plays `pull` from `offset_ms` into the fight.
     fn seek_to(&mut self, pull: &Pull, offset_ms: i64, autoplay: bool) {
-        let Some(video) = self.video_of(pull).cloned() else {
+        let Some(video) = self.video_of(pull) else {
             self.target = None;
             return;
         };
         let start = video.seconds as i64 * 1000 + STREAM_DELAY_MS + self.sync_ms(pull);
         let seconds = ((start + offset_ms).max(0)) as f64 / 1000.0;
-        if self.player.is_some() && self.loaded.as_deref() == Some(video.key().as_str()) {
+        if self.player.is_some() && self.loaded.as_deref().is_some_and(|key| video.is(key)) {
             self.seek = Some(if autoplay {
                 PlaybackCommand::Seek(seconds)
             } else {
@@ -1054,7 +1174,7 @@ impl CompetitorsUi {
         let video = self.video_of(pull)?;
         let state = self.player.as_ref()?.playback_state();
         let start = video.seconds as i64 * 1000 + STREAM_DELAY_MS + self.sync_ms(pull);
-        (state.ready && self.loaded.as_deref() == Some(video.key().as_str()))
+        (state.ready && self.loaded.as_deref().is_some_and(|key| video.is(key)))
             .then(|| (state.seconds * 1000.0).round() as i64 - start)
             .filter(|ms| *ms >= 0)
     }
@@ -1078,7 +1198,7 @@ impl CompetitorsUi {
         if offset_ms == self.sync_ms(pull) {
             return;
         }
-        let mut next = notes.clone();
+        let mut next = BossNotes::clone(notes);
         // An older pull-wide nudge moves onto the stream it was set for.
         if let (Some(old), Some(first)) = (next.syncs.remove(&pull.id), pull.videos.first()) {
             next.stream_syncs
@@ -1127,14 +1247,15 @@ impl CompetitorsUi {
             ctx.request_repaint_after(Duration::from_millis(50));
             return;
         }
-        let requested = self.requested.clone();
-        let current = target.video.key();
         if let Some(result) = take(&mut self.player_work) {
-            self.requested = None;
+            let requested = self.requested.take();
             match result {
                 // Picked another video while this one was on its way: skip it
                 // and ask for the one now picked.
-                Ok(_) if requested.as_ref().is_some_and(|(key, _)| *key != current) => {}
+                Ok(_)
+                    if requested
+                        .as_ref()
+                        .is_some_and(|(key, _)| !target.video.is(key)) => {}
                 Ok((url, token, preferences)) => {
                     let reused = self.player.as_mut().is_some_and(|player| {
                         player.can_reuse_for_url(&url)
@@ -1174,13 +1295,16 @@ impl CompetitorsUi {
                     self.loaded = None;
                 }
             }
-        } else if self.loaded.as_deref() != Some(target.video.key().as_str())
+        } else if !self
+            .loaded
+            .as_deref()
+            .is_some_and(|key| target.video.is(key))
             && self.player_work.is_none()
             && self.player_error.is_none()
         {
             let (video, seconds, autoplay) =
                 (target.video.clone(), target.seconds, target.autoplay);
-            self.requested = Some((current.clone(), seconds));
+            self.requested = Some((video.key(), seconds));
             self.player_work = Some(spawn(ctx, move |access| {
                 let url = competitors::player_url(access, &video, seconds, autoplay)?;
                 Ok((url, access.clone(), Preferences::load()))
@@ -1224,7 +1348,7 @@ impl CompetitorsUi {
         if self
             .pulls
             .as_ref()
-            .is_none_or(|(key, _, _)| Some(key) != self.pulls_key().as_ref())
+            .is_none_or(|(key, _, _)| !self.is_open(key))
         {
             ui.label(RichText::new("Loading pulls…").color(MUTED));
             return;
@@ -1406,30 +1530,8 @@ impl CompetitorsUi {
         });
     }
 
-    /// Every stream that has video in the loaded tier: the guild stream,
-    /// tanks, healers, DPS, then streams with no role, each in the officers'
-    /// order.
-    fn streams(&self) -> Vec<String> {
-        let mut names = self.listed_streams();
-        let listed = self
-            .pulls
-            .as_ref()
-            .map(|(_, pulls, _)| pulls.povs.as_slice())
-            .unwrap_or_default();
-        names.sort_by_key(|name| {
-            (
-                self.stream_role(name)
-                    .map_or(StreamRole::ALL.len(), |role| role as usize),
-                listed
-                    .iter()
-                    .position(|(pov, _)| pov == name)
-                    .unwrap_or(usize::MAX),
-            )
-        });
-        names
-    }
-
     /// The role officers gave a stream, for its icon.
+    #[cfg(test)]
     fn stream_role(&self, name: &str) -> Option<StreamRole> {
         self.pulls
             .as_ref()
@@ -1437,32 +1539,28 @@ impl CompetitorsUi {
             .and_then(|(_, role)| *role)
     }
 
-    fn listed_streams(&self) -> Vec<String> {
-        let mut names: Vec<String> = Vec::new();
-        let Some((_, pulls, _)) = self.pulls.as_ref() else {
-            return names;
-        };
-        for video in pulls
-            .bosses
+    /// The stream picker's names, in its order.
+    #[cfg(test)]
+    fn streams(&self) -> Vec<String> {
+        self.pulls
             .iter()
-            .flat_map(|boss| &boss.pulls)
-            .flat_map(|pull| &pull.videos)
-        {
-            if !names.contains(&video.pov) {
-                names.push(video.pov.clone());
-            }
-        }
-        names
+            .flat_map(|(_, loaded, _)| &loaded.streams)
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     fn draw_stream_picker(&mut self, ui: &mut egui::Ui) {
-        let streams = self.streams();
+        let loaded = self.loaded();
+        let streams = loaded
+            .as_ref()
+            .map_or(&[][..], |loaded| loaded.streams.as_slice());
+        // The stream picked last if this tier has it, else the first one.
         let current = self
             .pov
-            .clone()
-            .filter(|pov| streams.contains(pov))
-            .or_else(|| streams.first().cloned());
-        let Some(current) = current else {
+            .as_ref()
+            .and_then(|pov| streams.iter().find(|(name, _)| name == pov))
+            .or_else(|| streams.first());
+        let Some((current, role)) = current else {
             ui.add_enabled(
                 false,
                 egui::Button::new("No videos").min_size(egui::vec2(160.0, 0.0)),
@@ -1470,9 +1568,8 @@ impl CompetitorsUi {
             return;
         };
         let mut picked = None;
-        let roles: Vec<_> = streams.iter().map(|name| self.stream_role(name)).collect();
         let button = ui.add(
-            with_role_icon(ui, self.stream_role(&current), RichText::new(&current))
+            with_role_icon(ui, *role, RichText::new(current))
                 .right_text(RichText::new("⏷").small())
                 .min_size(egui::vec2(160.0, ui.spacing().interact_size.y)),
         );
@@ -1487,9 +1584,9 @@ impl CompetitorsUi {
                 egui::ScrollArea::vertical()
                     .max_height(420.0)
                     .show(ui, |ui| {
-                        for (name, role) in streams.iter().zip(&roles) {
+                        for (name, role) in streams {
                             let item = with_role_icon(ui, *role, RichText::new(name))
-                                .selected(*name == current)
+                                .selected(name == current)
                                 .frame_when_inactive(false)
                                 .min_size(egui::vec2(ui.available_width(), 0.0));
                             if ui.add(item).clicked() {
@@ -1498,18 +1595,18 @@ impl CompetitorsUi {
                         }
                     });
             });
-        let Some(pov) = picked.filter(|pov| *pov != current) else {
+        let Some(pov) = picked.filter(|pov| pov != current) else {
             return;
         };
         // The new stream opens at the same moment of the fight.
         let at = self.fight_ms().unwrap_or(0);
         self.pov = Some(pov);
         self.player_error = None;
-        if let Some((_, pull)) = self
-            .selected_pull()
-            .map(|(index, pull)| (index, pull.clone()))
+        if let Some((_, pull)) = loaded
+            .as_ref()
+            .and_then(|loaded| loaded.pull(self.boss, self.pull))
         {
-            self.seek_to(&pull, at, true);
+            self.seek_to(pull, at, true);
         }
     }
 
@@ -1520,9 +1617,10 @@ impl CompetitorsUi {
             ui.allocate_exact_size(egui::vec2(width, video_height), egui::Sense::hover());
         ui.painter()
             .rect_filled(rect, 5.0, Color32::from_rgb(10, 12, 16));
-        let selected = self
-            .selected_pull()
-            .map(|(index, pull)| (index, pull.clone()));
+        let loaded = self.loaded();
+        let selected = loaded
+            .as_ref()
+            .and_then(|loaded| loaded.pull(self.boss, self.pull));
         let message = match &selected {
             None => Some("Pick a pull"),
             Some((_, pull)) if pull.videos.is_empty() => Some("No video for this pull"),
@@ -1549,14 +1647,14 @@ impl CompetitorsUi {
         let Some((index, pull)) = selected else {
             return;
         };
-        let boss_name = self
-            .selection()
-            .map(|(_, boss)| boss.name.clone())
-            .unwrap_or_default();
+        let boss_name = loaded
+            .as_ref()
+            .and_then(|loaded| loaded.boss(self.boss))
+            .map_or("", |(_, boss)| boss.name.as_str());
         let show = self.show();
         if !pull.videos.is_empty() {
             ui.add_space(6.0);
-            self.draw_scrub(ui, &pull);
+            self.draw_scrub(ui, pull);
         }
         ui.add_space(8.0);
         egui::Frame::new()
@@ -1575,7 +1673,7 @@ impl CompetitorsUi {
                         ui.label(
                             RichText::new(pull.progress())
                                 .strong()
-                                .color(pull_color(&pull)),
+                                .color(pull_color(pull)),
                         );
                     }
                     if show.duration {
@@ -1605,7 +1703,7 @@ impl CompetitorsUi {
                 });
             });
         ui.add_space(8.0);
-        self.draw_notes(ui, &pull);
+        self.draw_notes(ui, pull);
     }
 
     /// A seek bar over this pull alone, from its start to its end, with the
@@ -1756,7 +1854,8 @@ impl CompetitorsUi {
         else {
             return;
         };
-        let notes: BossNotes = notes.clone();
+        // Shared, so the notes are read while this view changes.
+        let notes = Rc::clone(notes);
         let saving = self
             .notes_work
             .as_ref()
@@ -1852,7 +1951,7 @@ impl CompetitorsUi {
 
     fn store_notes(&mut self, next: BossNotes) {
         if let Some((_, notes, _)) = &mut self.notes {
-            *notes = next.clone();
+            *notes = Rc::new(next.clone());
         }
         self.notes_save = Some(next);
         self.notes_error = None;
@@ -1906,7 +2005,7 @@ impl CompetitorsUi {
                         egui::Button::new(label).fill(ACCENT),
                     )
                     .clicked();
-                if let Some(message) = problem.clone().or_else(|| self.setup_error.clone()) {
+                if let Some(message) = problem.as_deref().or(self.setup_error.as_deref()) {
                     ui.label(RichText::new(message).color(ERROR));
                 } else if unsaved {
                     ui.label(RichText::new("Unsaved changes").color(LATE));
@@ -2019,7 +2118,7 @@ impl CompetitorsUi {
         });
 
         for lookup in asks {
-            self.ask(&ctx, lookup);
+            self.ask(lookup, true);
         }
         if save {
             let next = self.setup.clone().expect("setup is loaded");
@@ -2319,42 +2418,51 @@ impl CompetitorsUi {
         });
     }
 
-    /// Starts one setup check, unless it already ran.
-    fn ask(&mut self, ctx: &egui::Context, lookup: competitors::Lookup) {
+    /// Puts one setup check in line, unless it is there or already ran. What
+    /// the officer just typed goes `first`; a saved setup's checks follow.
+    fn ask(&mut self, lookup: competitors::Lookup, first: bool) {
         if matches!(&lookup, competitors::Lookup::Youtube(id) if id.is_empty())
             || matches!(&lookup, competitors::Lookup::Twitch(login) if login.is_empty())
             || matches!(
                 self.checks.get(&lookup),
-                Some(CheckState::Running(_) | CheckState::Done(_))
+                Some(CheckState::Waiting(_) | CheckState::Running(..) | CheckState::Done(_))
             )
         {
             return;
         }
-        let query = lookup.clone();
-        let work = spawn(ctx, move |access| competitors::check(access, &query));
-        self.checks.insert(lookup, CheckState::Running(work));
+        self.checks.insert(lookup.clone(), CheckState::Waiting(0));
+        let entry = (lookup, Instant::now());
+        if first {
+            self.check_queue.push_front(entry);
+        } else {
+            self.check_queue.push_back(entry);
+        }
     }
 
-    /// Collects finished setup checks. A YouTube @handle that was found turns
-    /// into its channel id, which is what the setup keeps.
-    fn poll_checks(&mut self) {
+    /// Collects finished setup checks and starts the next ones in line. A
+    /// YouTube @handle that was found turns into its channel id, which is what
+    /// the setup keeps.
+    fn poll_checks(&mut self, ctx: &egui::Context) {
         let running: Vec<competitors::Lookup> = self
             .checks
             .iter()
-            .filter(|(_, state)| matches!(state, CheckState::Running(_)))
+            .filter(|(_, state)| matches!(state, CheckState::Running(..)))
             .map(|(lookup, _)| lookup.clone())
             .collect();
+        let mut busy = running.len();
         for lookup in running {
-            let Some(CheckState::Running(rx)) = self.checks.get_mut(&lookup) else {
+            let Some(CheckState::Running(rx, tries)) = self.checks.get_mut(&lookup) else {
                 continue;
             };
+            let tries = *tries;
             let mut work = Some(std::mem::replace(rx, mpsc::channel().1));
             let result = take(&mut work);
             match result {
                 None => {
                     if let Some(work) = work {
-                        self.checks.insert(lookup, CheckState::Running(work));
+                        self.checks.insert(lookup, CheckState::Running(work, tries));
                     }
+                    continue;
                 }
                 Some(Ok(found)) => {
                     if let (competitors::Lookup::Youtube(typed), Some(id)) =
@@ -2378,47 +2486,69 @@ impl CompetitorsUi {
                     }
                     self.checks.insert(lookup, CheckState::Done(found));
                 }
+                // A busy server or provider: try again shortly, a few times.
+                Some(Err(_)) if tries + 1 < CHECK_TRIES => {
+                    self.checks
+                        .insert(lookup.clone(), CheckState::Waiting(tries + 1));
+                    self.check_queue
+                        .push_back((lookup, Instant::now() + CHECK_RETRY));
+                }
                 Some(Err(_)) => {
                     self.checks.insert(lookup, CheckState::Failed);
                 }
+            }
+            busy -= 1;
+        }
+        // A whole roster is a few hundred checks: run a few at a time.
+        let now = Instant::now();
+        while busy < CHECKS_AT_ONCE {
+            let Some(next) = self.check_queue.iter().position(|(_, due)| *due <= now) else {
+                break;
+            };
+            let Some((lookup, _)) = self.check_queue.remove(next) else {
+                break;
+            };
+            let Some(CheckState::Waiting(tries)) = self.checks.get(&lookup) else {
+                continue;
+            };
+            let tries = *tries;
+            let query = lookup.clone();
+            let work = spawn(ctx, move |access| competitors::check(access, &query));
+            self.checks.insert(lookup, CheckState::Running(work, tries));
+            busy += 1;
+        }
+        if let Some(due) = self.check_queue.iter().map(|(_, due)| *due).min() {
+            if due > now {
+                ctx.request_repaint_after(due - now);
             }
         }
     }
 
     fn draw_rail(&mut self, ui: &mut egui::Ui) {
-        let Some((_, pulls, _)) = &self.pulls else {
+        // Read in place: the pulls are shared, and this view changes below.
+        let Some(loaded) = self.loaded() else {
             return;
         };
-        let bosses: Vec<(u64, String, usize, Option<String>)> = pulls
-            .bosses
-            .iter()
-            .map(|boss| {
-                (
-                    boss.encounter,
-                    boss.name.clone(),
-                    boss.pulls.len(),
-                    boss.killed().map(|kill| day(kill.start_ms)),
-                )
-            })
-            .collect();
-        let Some((_, boss)) = self.selection() else {
+        let Some((at, boss)) = loaded.boss(self.boss) else {
             return;
         };
-        let rows: Vec<Pull> = boss.pulls.clone();
-        let (encounter, boss_name) = (boss.encounter, boss.name.clone());
+        let rows = boss.pulls.as_slice();
+        let (encounter, boss_name) = (boss.encounter, boss.name.as_str());
         let kill = boss.killed().map(|kill| day(kill.start_ms));
         let best = boss.best().map(|index| rows[index].progress());
         let show = self.show();
-        let bests = new_bests(&rows);
-        let nights = if show.nights {
-            nights(&rows)
+        let bests = loaded.views[at].bests.as_slice();
+        let whole;
+        let nights: &[Night] = if show.nights {
+            &loaded.views[at].nights
         } else {
-            vec![Night {
+            whole = [Night {
                 first: 0,
                 last: rows.len().saturating_sub(1),
                 day: String::new(),
                 start: String::new(),
-            }]
+            }];
+            &whole
         };
         let selected = self.selected_pull().map(|(index, _)| index);
         let mut chosen_boss = None;
@@ -2435,20 +2565,21 @@ impl CompetitorsUi {
                     dropdown(
                         ui,
                         "competitor-boss",
-                        RichText::new(&boss_name).strong().color(TEXT),
+                        RichText::new(boss_name).strong().color(TEXT),
                         ui.available_width(),
                         |ui| {
-                            for (id, name, count, killed) in &bosses {
-                                let text = match killed {
+                            for boss in &loaded.bosses {
+                                let (name, count) = (&boss.name, boss.pulls.len());
+                                let text = match boss.killed().map(|kill| day(kill.start_ms)) {
                                     Some(day) => format!("{name}   {count} pulls · {day}"),
                                     None => format!("{name}   {count} pulls"),
                                 };
                                 let label = ui.add_enabled(
-                                    *count > 0,
-                                    egui::Button::selectable(*id == encounter, text),
+                                    count > 0,
+                                    egui::Button::selectable(boss.encounter == encounter, text),
                                 );
                                 if label.clicked() {
-                                    chosen_boss = Some(*id);
+                                    chosen_boss = Some(boss.encounter);
                                 }
                             }
                         },
@@ -2475,7 +2606,7 @@ impl CompetitorsUi {
                 });
                 if show.progress && rows.len() > 1 {
                     ui.add_space(6.0);
-                    if let Some(index) = progress_chart(ui, &rows, &nights, selected) {
+                    if let Some(index) = progress_chart(ui, rows, nights, selected) {
                         jump = Some(index);
                     }
                 }
@@ -2537,13 +2668,13 @@ impl CompetitorsUi {
             self.scroll_to = selected;
         }
         if let Some(index) = jump {
-            if !self.keeps(&rows, &bests, index) {
+            if !self.keeps(rows, bests, index) {
                 // A jump to a pull the filters hide shows every pull again.
                 self.video_filter = VideoFilter::All;
                 self.bests_only = false;
             }
             self.closed_nights
-                .remove(&(encounter, night_of(&nights, index)));
+                .remove(&(encounter, night_of(nights, index)));
             self.select(index, true);
         }
         ui.add_space(6.0);
@@ -2553,7 +2684,7 @@ impl CompetitorsUi {
         for (number, night) in nights.iter().enumerate().rev() {
             let shown: Vec<usize> = (night.first..=night.last)
                 .rev()
-                .filter(|index| self.keeps(&rows, &bests, *index))
+                .filter(|index| self.keeps(rows, bests, *index))
                 .collect();
             let filtered = self.video_filter != VideoFilter::All || self.bests_only;
             if shown.is_empty() && filtered {
@@ -2577,7 +2708,8 @@ impl CompetitorsUi {
                 .iter()
                 .position(|entry| *entry == Entry::Pull(index))
             {
-                let offset = (row as f32 - 4.0).max(0.0) * PULL_ROW;
+                // The list leaves the usual gap between its rows.
+                let offset = (row as f32 - 4.0).max(0.0) * (PULL_ROW + ui.spacing().item_spacing.y);
                 area = area.vertical_scroll_offset(offset);
             }
         }
@@ -2956,7 +3088,7 @@ mod tests {
             ..Default::default()
         };
         let key = ui.pulls_key().unwrap();
-        ui.adopt_pulls(key, pulls());
+        ui.adopt_pulls(key, Rc::new(pulls().into()));
         ui
     }
 
@@ -2979,10 +3111,72 @@ mod tests {
             ..Default::default()
         };
         let key = ui.pulls_key().unwrap();
-        ui.adopt_pulls(key, competitors::parse_pulls(&body).unwrap());
+        ui.adopt_pulls(
+            key,
+            Rc::new(competitors::parse_pulls(&body).unwrap().into()),
+        );
         assert_eq!(ui.streams(), ["Echo", "Tank", "Heals", "Pew", "None"]);
         assert_eq!(ui.stream_role("Heals"), Some(StreamRole::Healer));
         assert_eq!(ui.stream_role("None"), None);
+    }
+
+    #[test]
+    fn setup_checks_wait_in_line_and_what_was_just_typed_goes_first() {
+        let mut ui = CompetitorsUi::default();
+        let twitch = |name: &str| competitors::Lookup::Twitch(name.into());
+        ui.ask(twitch("saved_one"), false);
+        ui.ask(twitch("saved_two"), false);
+        ui.ask(twitch("saved_one"), false);
+        ui.ask(twitch(""), false);
+        ui.ask(twitch("typed"), true);
+        let line: Vec<_> = ui.check_queue.iter().map(|(lookup, _)| lookup).collect();
+        assert_eq!(
+            line,
+            [&twitch("typed"), &twitch("saved_one"), &twitch("saved_two")]
+        );
+        assert!(ui
+            .checks
+            .values()
+            .all(|state| matches!(state, CheckState::Waiting(0))));
+        // A finished check is not asked again; a failed one is.
+        ui.checks.insert(twitch("typed"), CheckState::Done(None));
+        ui.checks.insert(twitch("saved_one"), CheckState::Failed);
+        ui.check_queue.clear();
+        ui.ask(twitch("typed"), true);
+        ui.ask(twitch("saved_one"), true);
+        assert_eq!(ui.check_queue.len(), 1);
+    }
+
+    #[test]
+    fn loaded_pulls_keep_what_the_list_shows_of_each_boss() {
+        let pulls = pulls();
+        let loaded = Loaded::from(pulls.clone());
+        assert_eq!(loaded.views.len(), pulls.bosses.len());
+        for (boss, view) in pulls.bosses.iter().zip(&loaded.views) {
+            assert_eq!(view.bests, new_bests(&boss.pulls));
+            assert_eq!(view.nights, nights(&boss.pulls));
+        }
+        // Every stream with video, once, whatever pull it first appears on.
+        let mut seen: Vec<&str> = Vec::new();
+        for video in pulls
+            .bosses
+            .iter()
+            .flat_map(|boss| &boss.pulls)
+            .flat_map(|pull| &pull.videos)
+        {
+            if !seen.contains(&video.pov.as_str()) {
+                seen.push(&video.pov);
+            }
+        }
+        let mut listed: Vec<&str> = loaded
+            .streams
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(listed.len(), seen.len());
+        listed.sort_unstable();
+        seen.sort_unstable();
+        assert_eq!(listed, seen);
     }
 
     #[test]
@@ -3049,13 +3243,13 @@ mod tests {
     fn switched_off_notes_are_never_read() {
         let mut ui = opened();
         assert!(ui.notes_key().is_some());
-        ui.overview = Some(Overview {
+        ui.overview = Some(Rc::new(Overview {
             show: Show {
                 notes: false,
                 ..Show::default()
             },
             ..Overview::default()
-        });
+        }));
         assert!(ui.notes_key().is_none());
     }
 
@@ -3138,7 +3332,7 @@ mod tests {
     fn an_officers_video_sync_moves_the_pull_and_keeps_note_times() {
         let mut ui = opened();
         let key = ui.notes_key().unwrap();
-        ui.notes = Some((key, notes(true), Instant::now()));
+        ui.notes = Some((key, notes(true).into(), Instant::now()));
         let pull = ui.selected_pull().unwrap().1.clone();
         ui.set_sync(&pull, 3000);
         // 2689 s into the archive, 5 s usual delay, nudged 3 s later.
@@ -3175,7 +3369,7 @@ mod tests {
         // A nudge saved before streams had their own stays on the first stream.
         let mut saved = notes(true);
         saved.syncs.insert(pull.id, 3000);
-        ui.notes = Some((key, saved, Instant::now()));
+        ui.notes = Some((key, saved.into(), Instant::now()));
         assert_eq!(ui.sync_ms(&other), 3000);
         ui.pov = Some("PlayerX".into());
         assert_eq!(ui.sync_ms(&other), 0);
