@@ -249,6 +249,7 @@ pub struct GuildUi {
     main_rx: Option<(String, Reply<Option<String>>)>,
     tier_rx: Option<Reply<CharactersView>>,
     main_error: Option<String>,
+    order: RosterOrder,
 }
 
 impl GuildUi {
@@ -378,18 +379,6 @@ impl GuildUi {
         self.view.as_ref()
     }
 
-    fn members(&self) -> &[MemberCharacters] {
-        self.view
-            .as_ref()
-            .map_or(&[][..], |view| view.members.as_slice())
-    }
-
-    fn member(&self, user_id: &str) -> Option<&MemberCharacters> {
-        self.members()
-            .iter()
-            .find(|member| member.user_id == user_id)
-    }
-
     fn open_page(&mut self, user_id: &str, key: &str) {
         self.page = Some(Page {
             user_id: user_id.to_owned(),
@@ -398,21 +387,27 @@ impl GuildUi {
         self.main_error = None;
     }
 
-    fn request_detail(&mut self, ctx: &egui::Context, key: &str) {
-        if self.details.contains_key(key)
-            || self
-                .detail_rx
+    /// Reads a character's gear unless it is known, on its way or has failed.
+    /// Takes the fields it touches, so the caller can keep the view borrowed.
+    fn request_detail(
+        details: &HashMap<String, CharacterDetail>,
+        detail_rx: &mut Option<(String, Reply<CharacterDetail>)>,
+        detail_error: &mut Option<(String, String)>,
+        ctx: &egui::Context,
+        key: &str,
+    ) {
+        if details.contains_key(key)
+            || detail_rx
                 .as_ref()
                 .is_some_and(|(pending, _)| pending == key)
-            || self
-                .detail_error
+            || detail_error
                 .as_ref()
                 .is_some_and(|(failed, _)| failed == key)
         {
             return;
         }
         let Some(path) = detail_path(key) else {
-            self.detail_error = Some((key.to_owned(), "This character is unavailable.".into()));
+            *detail_error = Some((key.to_owned(), "This character is unavailable.".into()));
             return;
         };
         let (tx, rx) = mpsc::channel();
@@ -423,7 +418,7 @@ impl GuildUi {
             let _ = tx.send(result);
             ctx.request_repaint();
         });
-        self.detail_rx = Some((key.to_owned(), rx));
+        *detail_rx = Some((key.to_owned(), rx));
     }
 
     fn set_main(&mut self, ctx: &egui::Context, own_id: &str, user_id: &str, key: &str) {
@@ -470,18 +465,36 @@ impl GuildUi {
         if self.page.is_some() {
             return self.draw_page(ui, own_id);
         }
-        let members = roster_order(roster);
+        let characters = self
+            .view
+            .as_ref()
+            .map_or(&[][..], |view| view.members.as_slice());
+        if !self.order.current(roster, characters) {
+            self.order = RosterOrder::build(roster, characters);
+        }
+        // Each member in display order, with their characters.
+        let rows: Vec<(&RosterMember, Option<&MemberCharacters>)> = self
+            .order
+            .rows
+            .iter()
+            .filter_map(|(position, characters_at)| {
+                Some((
+                    roster_member(roster, *position)?,
+                    characters_at.and_then(|index| characters.get(index)),
+                ))
+            })
+            .collect();
         if !self.seeded && self.view.is_some() {
             self.expanded.insert(own_id.to_owned());
             self.seeded = true;
         }
 
         let mut refresh = false;
-        let online = members.iter().filter(|member| member.online).count();
-        let all_open = !members.is_empty()
-            && members
+        let online = rows.iter().filter(|(member, _)| member.online).count();
+        let all_open = !rows.is_empty()
+            && rows
                 .iter()
-                .all(|member| self.expanded.contains(&member.user_id));
+                .all(|(member, _)| self.expanded.contains(&member.user_id));
         let mut tier_pick = None;
         control_row(ui, |ui| {
             ui.label(
@@ -490,7 +503,7 @@ impl GuildUi {
                     .strong()
                     .color(primary_text()),
             );
-            pill(ui, &format!("{online}/{} online", members.len()));
+            pill(ui, &format!("{online}/{} online", rows.len()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if bar_button(ui, "Refresh").clicked() {
                     refresh = true;
@@ -509,7 +522,7 @@ impl GuildUi {
                     if all_open {
                         self.expanded.clear();
                     } else {
-                        self.expanded = members.iter().map(|m| m.user_id.clone()).collect();
+                        self.expanded = rows.iter().map(|(m, _)| m.user_id.clone()).collect();
                     }
                 }
                 if let Some(view) = self
@@ -524,9 +537,6 @@ impl GuildUi {
                 }
             });
         });
-        if let Some(raids) = tier_pick {
-            self.set_tier(ui.ctx(), raids);
-        }
         ui.add_space(10.0);
 
         let max_height = ui.available_height().max(0.0);
@@ -554,14 +564,13 @@ impl GuildUi {
                         let columns = Columns::new(ui.available_rect_before_wrap());
                         draw_column_titles(ui, &columns);
                         let mut group = None;
-                        for member in &members {
+                        for (member, characters) in rows.iter().copied() {
                             let role = profile::role_order(member.raid_role);
                             if group != Some(role) {
                                 group = Some(role);
                                 draw_group(ui, member.raid_role);
                             }
                             ui.push_id(&member.user_id, |ui| {
-                                let characters = self.member(&member.user_id);
                                 let expanded = self.expanded.contains(&member.user_id);
                                 if draw_member_row(
                                     ui,
@@ -597,6 +606,11 @@ impl GuildUi {
                     .color(muted_text()),
                 );
             });
+        // Nothing drawn after the control row reads what a tier save sets, so
+        // it starts here, once the rows no longer borrow the view.
+        if let Some(raids) = tier_pick {
+            self.set_tier(ui.ctx(), raids);
+        }
         if let Some(user_id) = toggle {
             if !self.expanded.remove(&user_id) {
                 self.expanded.insert(user_id);
@@ -612,23 +626,24 @@ impl GuildUi {
         let Some(page) = &self.page else {
             return false;
         };
-        let Some(member) = self.member(&page.user_id).cloned() else {
-            self.page = None;
-            return false;
-        };
         // An unlinked character falls back to the member's first one.
-        let Some(character) = member
-            .characters
-            .iter()
-            .find(|character| character.key == page.key)
-            .or_else(|| member.characters.first())
-            .cloned()
-        else {
+        let shown = self.view.as_ref().and_then(|view| {
+            let member = view
+                .members
+                .iter()
+                .find(|member| member.user_id == page.user_id)?;
+            let character = member
+                .characters
+                .iter()
+                .find(|character| character.key == page.key)
+                .or_else(|| member.characters.first())?;
+            Some((view, member, character))
+        });
+        let Some((view, member, character)) = shown else {
             self.page = None;
             return false;
         };
-        let can_edit =
-            own_id == member.user_id || self.view.as_ref().is_some_and(|view| view.can_edit_mains);
+        let can_edit = own_id == member.user_id || view.can_edit_mains;
         let mut refresh = false;
         let mut back = false;
         let mut chosen = None;
@@ -661,7 +676,7 @@ impl GuildUi {
                     ui,
                     "guild-character",
                     300.0,
-                    character_label(&character),
+                    character_label(character),
                     |ui| {
                         for option in &member.characters {
                             if ui
@@ -684,12 +699,13 @@ impl GuildUi {
         }
         ui.add_space(12.0);
 
-        let view_raids = self
-            .view
-            .as_ref()
-            .map(|view| view.raids.clone())
-            .unwrap_or_default();
-        self.request_detail(ui.ctx(), &character.key);
+        Self::request_detail(
+            &self.details,
+            &mut self.detail_rx,
+            &mut self.detail_error,
+            ui.ctx(),
+            &character.key,
+        );
         let detail = self.details.get(&character.key);
         let detail_error = self
             .detail_error
@@ -710,15 +726,15 @@ impl GuildUi {
             .show(ui, |ui| {
                 let width = (ui.available_width() - 18.0).max(300.0);
                 ui.set_width(width);
-                draw_header(ui, &character);
+                draw_header(ui, character);
                 if !character.synced() {
                     return;
                 }
                 ui.add_space(14.0);
-                draw_vault_and_lockouts(ui, &character, &view_raids);
+                draw_vault_and_lockouts(ui, character, &view.raids);
                 ui.add_space(14.0);
-                if let Some(checks) = character.checks {
-                    draw_checks(ui, &checks);
+                if let Some(checks) = &character.checks {
+                    draw_checks(ui, checks);
                     ui.add_space(18.0);
                 }
                 section_title(ui, "EQUIPPED");
@@ -737,19 +753,118 @@ impl GuildUi {
                 }
             });
 
+        // Only a click needs these once the view is no longer borrowed.
+        let (user_id, key) = if chosen.is_some() || make_main || refresh {
+            (member.user_id.clone(), character.key.clone())
+        } else {
+            Default::default()
+        };
         if back {
             self.page = None;
             self.main_error = None;
-        } else if let Some(key) = chosen {
-            self.open_page(&member.user_id, &key);
+        } else if let Some(chosen) = chosen {
+            self.open_page(&user_id, &chosen);
         } else if make_main {
-            self.set_main(ui.ctx(), own_id, &member.user_id, &character.key);
+            self.set_main(ui.ctx(), own_id, &user_id, &key);
         }
         if refresh {
             self.detail_error = None;
-            self.details.remove(&character.key);
+            self.details.remove(&key);
         }
         refresh
+    }
+}
+
+/// The roster in display order with where each member's characters are in the
+/// view. It holds everything it was worked out from and is worked out again
+/// when any of that differs, so it never orders an older roster or view.
+#[derive(Default)]
+struct RosterOrder {
+    /// What sorts each member, officers first, then raiders.
+    sorted_by: Vec<SortedBy>,
+    /// The view's members by id, in the view's order.
+    view: Vec<String>,
+    /// Per row: the member's position in the roster (see `roster_member`) and
+    /// their place among the view's members.
+    rows: Vec<(usize, Option<usize>)>,
+}
+
+#[derive(PartialEq)]
+struct SortedBy {
+    user_id: String,
+    name: String,
+    raid_role: Option<RaidRole>,
+    presence: u8,
+}
+
+/// Online before offline before not reporting.
+fn presence_order(member: &RosterMember) -> u8 {
+    if member.online {
+        0
+    } else if member.last_seen_at.is_some() {
+        1
+    } else {
+        2
+    }
+}
+
+impl RosterOrder {
+    fn build(roster: &Roster, characters: &[MemberCharacters]) -> Self {
+        let mut places: HashMap<&str, usize> = HashMap::new();
+        for (index, member) in characters.iter().enumerate() {
+            // The first entry wins, as it does in a search from the front.
+            places.entry(member.user_id.as_str()).or_insert(index);
+        }
+        Self {
+            sorted_by: roster
+                .officers
+                .iter()
+                .chain(&roster.raiders)
+                .map(|member| SortedBy {
+                    user_id: member.user_id.clone(),
+                    name: member.name.clone(),
+                    raid_role: member.raid_role,
+                    presence: presence_order(member),
+                })
+                .collect(),
+            view: characters
+                .iter()
+                .map(|member| member.user_id.clone())
+                .collect(),
+            rows: roster_order(roster)
+                .into_iter()
+                .filter_map(|position| {
+                    let member = roster_member(roster, position)?;
+                    Some((position, places.get(member.user_id.as_str()).copied()))
+                })
+                .collect(),
+        }
+    }
+
+    /// True while everything `build` read is what it was.
+    fn current(&self, roster: &Roster, characters: &[MemberCharacters]) -> bool {
+        let members = roster.officers.iter().chain(&roster.raiders);
+        self.sorted_by.len() == roster.officers.len() + roster.raiders.len()
+            && self.sorted_by.iter().zip(members).all(|(was, member)| {
+                was.user_id == member.user_id
+                    && was.name == member.name
+                    && was.raid_role == member.raid_role
+                    && was.presence == presence_order(member)
+            })
+            && self.view.len() == characters.len()
+            && self
+                .view
+                .iter()
+                .zip(characters)
+                .all(|(id, member)| *id == member.user_id)
+    }
+}
+
+/// The member at a position counted through the officers, then the raiders.
+fn roster_member(roster: &Roster, position: usize) -> Option<&RosterMember> {
+    match position.checked_sub(roster.officers.len()) {
+        None => roster.officers.get(position),
+        Some(raider) => roster.raiders.get(raider),
     }
 }
 
@@ -820,11 +935,10 @@ pub(crate) fn pill(ui: &mut egui::Ui, text: &str) {
 
 /// Officers pick the current tier's raids. Returns the new list when it changed.
 fn tier_picker(ui: &mut egui::Ui, view: &CharactersView) -> Option<Vec<u64>> {
-    let tier = view.tier();
     let names: Vec<&str> = view
         .raids
         .iter()
-        .filter(|raid| tier.contains(&raid.id))
+        .filter(|raid| in_tier(&view.raids, raid.id))
         .map(|raid| short_raid(&raid.name))
         .collect();
     let mut picked = None;
@@ -835,7 +949,7 @@ fn tier_picker(ui: &mut egui::Ui, view: &CharactersView) -> Option<Vec<u64>> {
         RichText::new(names.join(" · ")).color(primary_text()),
         |ui| {
             for raid in &view.raids {
-                let mut on = tier.contains(&raid.id);
+                let mut on = in_tier(&view.raids, raid.id);
                 if ui.checkbox(&mut on, &raid.name).changed() {
                     let next: Vec<u64> = view
                         .raids
@@ -845,7 +959,7 @@ fn tier_picker(ui: &mut egui::Ui, view: &CharactersView) -> Option<Vec<u64>> {
                             if *id == raid.id {
                                 on
                             } else {
-                                tier.contains(id)
+                                in_tier(&view.raids, *id)
                             }
                         })
                         .collect();
@@ -859,30 +973,43 @@ fn tier_picker(ui: &mut egui::Ui, view: &CharactersView) -> Option<Vec<u64>> {
     picked
 }
 
+/// Whether `CharactersView::tier` holds the raid, without building its set:
+/// the flagged raids, or every raid when an older server flags none.
+fn in_tier(raids: &[RaidInstance], id: u64) -> bool {
+    let mut flagged = false;
+    let mut known = false;
+    for raid in raids {
+        if raid.tier {
+            if raid.id == id {
+                return true;
+            }
+            flagged = true;
+        }
+        known |= raid.id == id;
+    }
+    known && !flagged
+}
+
 /// "The Unbinding of Kith'ix" reads "Unbinding of Kith'ix" where space is short.
 pub(crate) fn short_raid(name: &str) -> &str {
     name.strip_prefix("The ").unwrap_or(name)
 }
 
 /// Tanks, healers, DPS, then no role; online before offline before not reporting; then by name.
-fn roster_order(roster: &Roster) -> Vec<&RosterMember> {
-    let mut members: Vec<&RosterMember> = roster.officers.iter().chain(&roster.raiders).collect();
-    members.sort_by_cached_key(|member| {
-        let presence = if member.online {
-            0
-        } else if member.last_seen_at.is_some() {
-            1
-        } else {
-            2
-        };
+/// Returns each member's position in the roster (see `roster_member`).
+fn roster_order(roster: &Roster) -> Vec<usize> {
+    let members: Vec<&RosterMember> = roster.officers.iter().chain(&roster.raiders).collect();
+    let mut order: Vec<usize> = (0..members.len()).collect();
+    order.sort_by_cached_key(|position| {
+        let member = members[*position];
         (
             profile::role_order(member.raid_role),
-            presence,
+            presence_order(member),
             member.name.to_lowercase(),
             member.user_id.clone(),
         )
     });
-    members
+    order
 }
 
 fn sort_characters(characters: &mut [CharacterRow]) {
@@ -2150,6 +2277,143 @@ mod tests {
     }
 
     #[test]
+    fn the_roster_order_is_kept_until_the_roster_or_the_view_changes() {
+        let member = |id: &str, name: &str, online: bool| RosterMember {
+            user_id: id.to_owned(),
+            name: name.to_owned(),
+            avatar: None,
+            raid_role: Some(RaidRole::Dps),
+            role: "Raider".to_owned(),
+            online,
+            last_seen_at: None,
+            app_version: None,
+            platform: None,
+        };
+        let characters = |ids: &[&str]| -> Vec<MemberCharacters> {
+            ids.iter()
+                .map(|id| MemberCharacters {
+                    user_id: (*id).to_owned(),
+                    ..MemberCharacters::default()
+                })
+                .collect()
+        };
+        let roster = Roster {
+            generated_at: String::new(),
+            online_window_seconds: 120,
+            officers: vec![member("1", "Sep", false), member("2", "andy", true)],
+            raiders: vec![member("3", "Luml", false), member("4", "Aery", false)],
+            can_edit_roles: false,
+        };
+        // "3" is listed twice: the first entry is the one a search finds.
+        let view = characters(&["4", "3", "9", "3", "1"]);
+
+        let order = RosterOrder::build(&roster, &view);
+        let rows: Vec<(&str, Option<usize>)> = order
+            .rows
+            .iter()
+            .map(|(position, place)| {
+                (
+                    roster_member(&roster, *position).unwrap().name.as_str(),
+                    *place,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("andy", None),
+                ("Aery", Some(0)),
+                ("Luml", Some(1)),
+                ("Sep", Some(4))
+            ]
+        );
+        for (position, place) in &order.rows {
+            let id = &roster_member(&roster, *position).unwrap().user_id;
+            assert_eq!(*place, view.iter().position(|member| &member.user_id == id));
+        }
+        assert!(roster_member(&roster, 4).is_none());
+        assert!(order.current(&roster, &view));
+        // Nothing is current before the first build, unless there is nothing.
+        assert!(!RosterOrder::default().current(&roster, &view));
+        assert!(RosterOrder::default().current(
+            &Roster {
+                officers: Vec::new(),
+                raiders: Vec::new(),
+                ..roster.clone()
+            },
+            &[]
+        ));
+
+        // Everything the order is sorted by, and who is on the roster.
+        let changed = |change: &dyn Fn(&mut Roster)| {
+            let mut roster = roster.clone();
+            change(&mut roster);
+            roster
+        };
+        for other in [
+            changed(&|roster| roster.officers[0].online = true),
+            changed(&|roster| roster.raiders[0].last_seen_at = Some("2026-11-07".into())),
+            changed(&|roster| roster.raiders[1].name = "Zaery".into()),
+            changed(&|roster| roster.officers[1].raid_role = Some(RaidRole::Tank)),
+            changed(&|roster| roster.raiders[0].user_id = "5".into()),
+            changed(&|roster| roster.raiders.swap(0, 1)),
+            changed(&|roster| {
+                let moved = roster.raiders.remove(0);
+                roster.officers.push(moved);
+                roster.officers.swap(0, 2);
+            }),
+            changed(&|roster| {
+                roster.raiders.pop();
+            }),
+            changed(&|roster| roster.raiders.push(member("5", "New", false))),
+        ] {
+            assert!(!order.current(&other, &view));
+        }
+        // What does not sort a member leaves the order alone.
+        let same = changed(&|roster| {
+            roster.generated_at = "later".into();
+            roster.officers[1].app_version = Some("1.0".into());
+            roster.officers[1].avatar = Some("https://cdn.discordapp.com/a.png".into());
+        });
+        assert!(order.current(&same, &view));
+
+        // The view's members, and their order.
+        assert!(!order.current(&roster, &characters(&["4", "3", "9", "3"])));
+        assert!(!order.current(&roster, &characters(&["3", "4", "9", "3", "1"])));
+        assert!(!order.current(&roster, &[]));
+    }
+
+    #[test]
+    fn the_tier_picker_reads_the_tier_without_its_set() {
+        let raids = |flags: &[(u64, bool)]| -> CharactersView {
+            CharactersView {
+                raids: flags
+                    .iter()
+                    .map(|(id, tier)| RaidInstance {
+                        id: *id,
+                        tier: *tier,
+                        ..RaidInstance::default()
+                    })
+                    .collect(),
+                ..CharactersView::default()
+            }
+        };
+        for view in [
+            raids(&[]),
+            raids(&[(1, false), (2, false)]),
+            raids(&[(1, true), (2, false), (3, true)]),
+            // An id listed twice counts when either entry is flagged.
+            raids(&[(1, false), (2, false), (1, true)]),
+            raids(&[(1, true), (1, false)]),
+        ] {
+            let tier = view.tier();
+            for id in 0..5 {
+                assert_eq!(in_tier(&view.raids, id), tier.contains(&id), "{id}");
+            }
+        }
+    }
+
+    #[test]
     fn roster_sorts_by_role_then_presence_then_name() {
         let member =
             |id: &str, name: &str, role: Option<RaidRole>, online: bool, seen: bool| RosterMember {
@@ -2181,8 +2445,8 @@ mod tests {
             can_edit_roles: false,
         };
         let names: Vec<&str> = roster_order(&roster)
-            .iter()
-            .map(|member| member.name.as_str())
+            .into_iter()
+            .map(|position| roster_member(&roster, position).unwrap().name.as_str())
             .collect();
         assert_eq!(
             names,
