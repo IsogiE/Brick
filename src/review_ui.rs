@@ -1971,6 +1971,9 @@ impl ReviewUi {
         if let Some(i) = selected.filter(|i| Some(*i) != index) {
             action.command = self.navigate_pull(pulls[i].clone());
         }
+        // Refill last paint's list rather than allocating one for each paint.
+        let mut covered = self.pov_menu.covered.take().unwrap_or_default();
+        covered.clear();
         let coverage_context = self.pov_selection_context(state).map(|(pull, at_ms)| {
             let at_ms = if action.command.is_some() {
                 at_ms
@@ -1979,16 +1982,12 @@ impl ReviewUi {
                     .as_deref()
                     .map_or(at_ms, |peer| peer.position().0)
             };
-            (pull.clone(), at_ms)
+            (pull, at_ms)
         });
-        let covered: Vec<bool> = povs
-            .iter()
-            .map(|candidate| {
-                coverage_context
-                    .as_ref()
-                    .is_some_and(|(pull, at_ms)| self.pov_covers_moment(candidate, pull, *at_ms))
-            })
-            .collect();
+        covered.extend(povs.iter().map(|candidate| {
+            coverage_context
+                .is_some_and(|(pull, at_ms)| self.pov_covers_moment(candidate, pull, at_ms))
+        }));
         let available: Vec<usize> = covered
             .iter()
             .enumerate()
@@ -2309,13 +2308,18 @@ impl ReviewUi {
         ui: &mut egui::Ui,
         state: &PlaybackState,
     ) -> Option<PlaybackCommand> {
-        let Some(pull) = self.pull.clone() else {
+        // Only the open pull's bounds and boss are needed, not a copy of it.
+        let Some((pull_start_ms, pull_end_ms, encounter)) = self
+            .pull
+            .as_ref()
+            .map(|pull| (pull.start_ms, pull.end_ms, pull.encounter))
+        else {
             if self.playback.is_some() {
                 ui.label(RichText::new("Between raid pulls").color(MUTED));
             }
             return None;
         };
-        let duration = (pull.end_ms - pull.start_ms) as f64 / 1000.0;
+        let duration = (pull_end_ms - pull_start_ms) as f64 / 1000.0;
         let video_start = self.active_playback_range()?.0;
         if !video_start.is_finite() {
             return None;
@@ -2374,7 +2378,7 @@ impl ReviewUi {
                 .clicked()
             {
                 command = if replay {
-                    self.seek_absolute(pull.start_ms)
+                    self.seek_absolute(pull_start_ms)
                 } else {
                     Some(if playing {
                         PlaybackCommand::Pause
@@ -2422,7 +2426,7 @@ impl ReviewUi {
             if response.drag_stopped() || (response.changed() && !response.dragged()) {
                 self.scrub = None;
                 command = self.seek_absolute_with_playback(
-                    pull.start_ms + (position * 1000.0).round() as i64,
+                    pull_start_ms + (position * 1000.0).round() as i64,
                     playback_intent(state, self.playback.as_ref()),
                 );
             }
@@ -2488,15 +2492,11 @@ impl ReviewUi {
         ];
         let mut chosen = None;
         let mut note_seek = None;
-        let notes = self
-            .notes_lane()
-            .then(|| self.current_notes().cloned())
-            .flatten();
-        if let Some(notes) = &notes {
-            note_seek = self.draw_notes_lane(ui, rect, grid, &pull, duration, notes);
+        let notes = self.notes_lane().then(|| self.current_notes()).flatten();
+        if let Some(notes) = notes {
+            note_seek = self.draw_notes_lane(ui, rect, grid, pull_start_ms, duration, notes);
         }
         let first_lane = usize::from(notes.is_some());
-        let encounter = pull.encounter;
         let picks = self.boss_picks.clone().unwrap_or_default();
         let boss_lane = self.boss_lane();
         let painter = ui.painter();
@@ -2571,7 +2571,7 @@ impl ReviewUi {
             let mut clusters: Vec<(f32, Vec<&RaidEvent>)> = Vec::new();
             for event in events {
                 let x = grid.left()
-                    + ((event.at_ms - pull.start_ms) as f64 / 1000.0 / duration) as f32
+                    + ((event.at_ms - pull_start_ms) as f64 / 1000.0 / duration) as f32
                         * grid.width();
                 if let Some((last_x, cluster)) =
                     clusters.last_mut().filter(|(last_x, _)| x - *last_x < 17.0)
@@ -2624,7 +2624,7 @@ impl ReviewUi {
                         format!(
                             "{} at {}. {} events. Watch this moment",
                             event_description(events[0]),
-                            clock((events[0].at_ms - pull.start_ms) as f64 / 1000.0),
+                            clock((events[0].at_ms - pull_start_ms) as f64 / 1000.0),
                             events.len()
                         ),
                     )
@@ -2636,7 +2636,7 @@ impl ReviewUi {
                     for event in events.iter().take(12) {
                         ui.label(format!(
                             "{}  {}",
-                            clock((event.at_ms - pull.start_ms) as f64 / 1000.0),
+                            clock((event.at_ms - pull_start_ms) as f64 / 1000.0),
                             event_description(event)
                         ));
                     }
@@ -2651,7 +2651,7 @@ impl ReviewUi {
         if boss_lane {
             for event in self.events.iter().filter(|event| event.phase.is_some()) {
                 let x = grid.left()
-                    + ((event.at_ms - pull.start_ms) as f64 / 1000.0 / duration) as f32
+                    + ((event.at_ms - pull_start_ms) as f64 / 1000.0 / duration) as f32
                         * grid.width();
                 painter.line_segment(
                     [egui::pos2(x, grid.top()), egui::pos2(x, grid.bottom())],
@@ -2693,7 +2693,7 @@ impl ReviewUi {
                 .filter(|p| grid.contains(*p))
             {
                 command = self.seek_absolute(
-                    pull.start_ms
+                    pull_start_ms
                         + (((pos.x - grid.left()) / grid.width()).clamp(0.0, 1.0) as f64
                             * duration
                             * 1000.0) as i64,
@@ -2705,8 +2705,8 @@ impl ReviewUi {
 
     /// The Notes tab: everyone reads the boss's notes; officers add and remove them.
     fn draw_notes_panel(&mut self, ui: &mut egui::Ui) -> Option<PlaybackCommand> {
-        let pull = self.pull.clone()?;
-        let Some(notes) = self.current_notes().cloned() else {
+        let pull_start_ms = self.pull.as_ref()?.start_ms;
+        if self.current_notes().is_none() {
             match &self.notes_error {
                 Some(error) => {
                     ui.label(RichText::new(error).small().color(MUTED));
@@ -2716,7 +2716,11 @@ impl ReviewUi {
                 }
             }
             return None;
-        };
+        }
+        // Lend the notes to this panel instead of copying them for each paint.
+        // Nothing below reads `self.notes`; an edit replaces it, and otherwise
+        // the same notes go back before anything else can look.
+        let notes = self.notes.take()?;
         let saving =
             self.notes_save.is_some() || matches!(self.work_action, Some(Action::SaveNotes(_)));
         if notes.can_edit {
@@ -2792,7 +2796,7 @@ impl ReviewUi {
                             .on_hover_text("Click to watch this moment")
                             .clicked()
                         {
-                            seek = Some(pull.start_ms + note.at_ms);
+                            seek = Some(pull_start_ms + note.at_ms);
                         }
                     });
                 }
@@ -2803,6 +2807,9 @@ impl ReviewUi {
             self.notes_save = Some(next);
             self.notes_error = None;
         }
+        if self.notes.is_none() {
+            self.notes = Some(notes);
+        }
         seek.and_then(|at_ms| self.seek_absolute(at_ms))
     }
 
@@ -2812,7 +2819,7 @@ impl ReviewUi {
         ui: &egui::Ui,
         rect: egui::Rect,
         grid: egui::Rect,
-        pull: &Pull,
+        pull_start_ms: i64,
         duration: f64,
         notes: &BossNotes,
     ) -> Option<i64> {
@@ -2887,7 +2894,7 @@ impl ReviewUi {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text.clone())
             });
             if marker.clicked() {
-                seek = Some(pull.start_ms + cluster[0].at_ms);
+                seek = Some(pull_start_ms + cluster[0].at_ms);
             }
             marker.on_hover_ui(|ui| {
                 ui.label(&text);
@@ -5932,6 +5939,72 @@ mod tests {
         let mut peer = ui.metadata_peer();
         peer.key = pov_key(&stream);
         assert_eq!(fail(&mut peer, throttled), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn painting_the_notes_tab_shows_the_notes_and_leaves_them_as_they_were() {
+        let (review, pull, _) = fixture();
+        let mut ui = ReviewUi::default();
+        ui.review = Some(review);
+        ui.active = true;
+        ui.select(pull.clone());
+        ui.notes_tab = true;
+        let notes = BossNotes {
+            encounter: pull.encounter,
+            difficulty: pull.difficulty,
+            revision: 4,
+            notes: vec![
+                boss_timeline::BossNote {
+                    at_ms: 80_000,
+                    text: "Pain point".into(),
+                },
+                boss_timeline::BossNote {
+                    at_ms: 95_000,
+                    text: "Second note".into(),
+                },
+            ],
+            syncs: Default::default(),
+            stream_syncs: Default::default(),
+            can_edit: true,
+        };
+        let paint = |ui: &mut ReviewUi| {
+            let ctx = egui::Context::default();
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let output = ctx.run_ui(egui::RawInput::default(), |egui| {
+                    egui::CentralPanel::default().show_inside(egui, |egui| {
+                        assert!(ui.draw_notes_panel(egui).is_none());
+                    });
+                });
+                texts = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            texts
+        };
+        // Not read yet: a spinner, and nothing to lend.
+        assert!(!paint(&mut ui).iter().any(|text| text == "Pain point"));
+        assert!(ui.notes.is_none());
+        ui.notes = Some(notes.clone());
+        let texts = paint(&mut ui);
+        for expected in ["Pain point", "Second note", "1:20", "1:35", "Add note"] {
+            assert!(texts.iter().any(|text| text == expected), "{expected}");
+        }
+        assert_eq!(ui.notes.as_ref(), Some(&notes));
+        assert!(ui.notes_save.is_none());
+        // Another boss's notes are neither shown nor disturbed.
+        let other = BossNotes {
+            encounter: pull.encounter + 1,
+            ..notes.clone()
+        };
+        ui.notes = Some(other.clone());
+        assert!(!paint(&mut ui).iter().any(|text| text == "Pain point"));
+        assert_eq!(ui.notes.as_ref(), Some(&other));
     }
 
     #[test]
