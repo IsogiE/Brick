@@ -5,8 +5,11 @@
 //! has none, the row shows coloured initials.
 
 use std::{
-    collections::HashMap,
-    sync::{mpsc, Arc, Mutex, OnceLock},
+    collections::{HashMap, HashSet},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
+    },
 };
 
 use eframe::egui::{self, Color32};
@@ -19,6 +22,7 @@ const MAX_SIDE: u32 = 256;
 const MAX_LINKS: usize = 256;
 const WORKERS: usize = 6;
 const CACHE_SCOPE: &str = "discord-avatars";
+const STORE_ID: &str = "discord-avatars";
 const MAX_CACHE_BYTES: usize = 1536 * 1024;
 
 enum Slot {
@@ -31,6 +35,9 @@ enum Slot {
 #[derive(Default)]
 struct Store {
     slots: HashMap<String, Slot>,
+    /// Links that are not Discord CDN pictures, so each is parsed only once.
+    /// Every link with a slot was accepted before it got one.
+    rejected: HashSet<String>,
     queue: Option<mpsc::Sender<String>>,
     disk: Arc<Disk>,
 }
@@ -39,14 +46,21 @@ struct Store {
 #[derive(Default)]
 struct Disk {
     saved: OnceLock<HashMap<String, Vec<u8>>>,
+    /// Links queued or loading. Counted outside `state`, so the UI thread
+    /// that queues a link never waits for a worker.
+    pending: AtomicUsize,
     state: Mutex<DiskState>,
+    /// The number of the newest snapshot written. Workers hold this, and not
+    /// `state`, while the cache file is encrypted and written.
+    written: Mutex<u64>,
 }
 
 #[derive(Default)]
 struct DiskState {
     seen: HashMap<String, Vec<u8>>,
-    pending: usize,
     dirty: bool,
+    /// Counts the snapshots taken; a later one holds all an earlier one did.
+    snapshots: u64,
 }
 
 type Shared = Arc<Mutex<Store>>;
@@ -61,12 +75,9 @@ pub(crate) fn draw(
     radius: f32,
     text_size: f32,
 ) {
-    if let Some(texture) = link
-        .filter(|link| valid(link))
-        .and_then(|link| texture(ui.ctx(), link))
-    {
+    if let Some(texture) = link.and_then(|link| texture(ui.ctx(), link)) {
         let rect = egui::Rect::from_center_size(center, egui::Vec2::splat(radius * 2.0));
-        egui::Image::new((texture.id(), rect.size()))
+        egui::Image::new((texture, rect.size()))
             .corner_radius(radius)
             .paint_at(ui, rect);
         return;
@@ -87,26 +98,39 @@ pub(crate) fn draw(
     );
 }
 
-fn texture(ctx: &egui::Context, link: &str) -> Option<egui::TextureHandle> {
+/// The picture's texture once it is ready. The slot keeps the texture alive;
+/// the id is all a frame needs to paint it.
+fn texture(ctx: &egui::Context, link: &str) -> Option<egui::TextureId> {
     let store = ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<Shared>(egui::Id::new("discord-avatars"))
+        data.get_temp_mut_or_default::<Shared>(egui::Id::new(STORE_ID))
             .clone()
     });
     let mut guard = store.lock().ok()?;
     match guard.slots.get(link) {
-        Some(Slot::Ready(texture)) => return Some(texture.clone()),
+        Some(Slot::Ready(texture)) => return Some(texture.id()),
         Some(Slot::Loading | Slot::Failed) => return None,
         Some(Slot::Decoded(_)) => {
             let Some(Slot::Decoded(image)) = guard.slots.remove(link) else {
                 return None;
             };
             let texture = ctx.load_texture(link, image, egui::TextureOptions::LINEAR);
-            guard
-                .slots
-                .insert(link.to_owned(), Slot::Ready(texture.clone()));
-            return Some(texture);
+            let id = texture.id();
+            guard.slots.insert(link.to_owned(), Slot::Ready(texture));
+            return Some(id);
         }
         None => {}
+    }
+    // A link is only parsed the first time it is seen: one with a slot was
+    // accepted then, and a rejected one is remembered.
+    if guard.rejected.contains(link) {
+        return None;
+    }
+    if !valid(link) {
+        if guard.rejected.len() >= MAX_LINKS {
+            guard.rejected.clear();
+        }
+        guard.rejected.insert(link.to_owned());
+        return None;
     }
     if guard.slots.len() >= MAX_LINKS {
         guard.slots.clear();
@@ -119,9 +143,9 @@ fn texture(ctx: &egui::Context, link: &str) -> Option<egui::TextureHandle> {
             queue
         }
     };
-    if let Ok(mut disk) = guard.disk.state.lock() {
-        disk.pending += 1;
-    }
+    // Not under `state`: a worker may hold that for as long as it takes to
+    // copy the cache, and this is the UI thread.
+    guard.disk.pending.fetch_add(1, Ordering::SeqCst);
     if queue.send(link.to_owned()).is_ok() {
         guard.slots.insert(link.to_owned(), Slot::Loading);
     }
@@ -184,14 +208,28 @@ fn load(disk: &Disk, link: &str) -> Result<egui::ColorImage, String> {
 /// Writes the cache once the queue drains after a download. Pictures seen this
 /// session come first; older ones stay while they fit.
 fn finish(disk: &Disk) {
-    let Ok(mut state) = disk.state.lock() else {
-        return;
-    };
-    state.pending = state.pending.saturating_sub(1);
-    if state.pending > 0 || !state.dirty {
-        return;
+    if let Some((number, packed)) = snapshot(disk) {
+        write_snapshot(disk, number, || {
+            crate::protected_cache::save(CACHE_SCOPE, &packed).is_ok()
+        });
+    }
+}
+
+/// Counts one link as done. When it was the last one and something was
+/// downloaded, returns the cache to write, numbered in the order taken.
+fn snapshot(disk: &Disk) -> Option<(u64, Vec<u8>)> {
+    let mut state = disk.state.lock().ok()?;
+    let left = disk
+        .pending
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |pending| {
+            Some(pending.saturating_sub(1))
+        })
+        .map_or(0, |before| before.saturating_sub(1));
+    if left > 0 || !state.dirty {
+        return None;
     }
     state.dirty = false;
+    state.snapshots += 1;
     let mut entries: Vec<(&str, &[u8])> = state
         .seen
         .iter()
@@ -205,7 +243,20 @@ fn finish(disk: &Disk) {
                 .map(|(link, bytes)| (link.as_str(), bytes.as_slice())),
         );
     }
-    let _ = crate::protected_cache::save(CACHE_SCOPE, &pack(&entries));
+    Some((state.snapshots, pack(&entries)))
+}
+
+/// Writes a snapshot unless a newer one is already written. Snapshots are
+/// written one at a time, and never while `state` is held: encrypting and
+/// syncing the file, and at times the keyring, can take a while. A write that
+/// failed does not count, so an older snapshot may still be written after it.
+fn write_snapshot(disk: &Disk, number: u64, write: impl FnOnce() -> bool) {
+    let Ok(mut written) = disk.written.lock() else {
+        return;
+    };
+    if *written < number && write() {
+        *written = number;
+    }
 }
 
 /// Length-prefixed link and PNG pairs, cut off before the size limit.
@@ -301,6 +352,144 @@ mod tests {
         assert!(!valid("https://cdn.discordapp.com:8443/a.png"));
         assert!(!valid("https://example.com/a.png"));
         assert!(!valid("not a link"));
+    }
+
+    #[test]
+    fn a_link_is_checked_once_and_a_rejected_one_starts_nothing() {
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            assert!(texture(&ctx, "http://cdn.discordapp.com/avatars/222/a.png").is_none());
+            assert!(texture(&ctx, "not a link").is_none());
+        }
+        let store = ctx.data_mut(|data| {
+            data.get_temp_mut_or_default::<Shared>(egui::Id::new(STORE_ID))
+                .clone()
+        });
+        let mut store = store.lock().unwrap();
+        assert_eq!(store.rejected.len(), 2);
+        assert!(store.slots.is_empty() && store.queue.is_none());
+        assert_eq!(store.disk.pending.load(Ordering::SeqCst), 0);
+
+        // An accepted link has a slot, and is never parsed again.
+        let link = "https://cdn.discordapp.com/avatars/222/a.png?size=64";
+        store.slots.insert(link.to_owned(), Slot::Failed);
+        drop(store);
+        assert!(texture(&ctx, link).is_none());
+        let store = ctx.data_mut(|data| {
+            data.get_temp_mut_or_default::<Shared>(egui::Id::new(STORE_ID))
+                .clone()
+        });
+        let store = store.lock().unwrap();
+        assert_eq!(store.rejected.len(), 2);
+        assert!(store.queue.is_none());
+    }
+
+    fn seen(disk: &Disk, link: &str, bytes: &[u8]) {
+        let mut state = disk.state.lock().unwrap();
+        state.seen.insert(link.to_owned(), bytes.to_vec());
+        state.dirty = true;
+    }
+
+    #[test]
+    fn the_cache_is_written_once_the_queue_drains_after_a_download() {
+        let a = "https://cdn.discordapp.com/avatars/1/a.png";
+        let b = "https://cdn.discordapp.com/avatars/2/b.png";
+        let disk = Disk::default();
+        disk.pending.store(2, Ordering::SeqCst);
+        seen(&disk, a, b"first");
+        // Another link is still loading.
+        assert!(snapshot(&disk).is_none());
+        assert_eq!(disk.pending.load(Ordering::SeqCst), 1);
+        seen(&disk, b, b"second");
+        let (number, packed) = snapshot(&disk).unwrap();
+        assert_eq!(number, 1);
+        let entries = unpack(&packed).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            (entries[a].as_slice(), entries[b].as_slice()),
+            (&b"first"[..], &b"second"[..])
+        );
+        // Nothing new since: nothing to write, and the count stays at zero.
+        assert!(snapshot(&disk).is_none());
+        assert_eq!(disk.pending.load(Ordering::SeqCst), 0);
+        // A picture read back from the cache does not make it worth writing.
+        disk.pending.store(1, Ordering::SeqCst);
+        disk.state
+            .lock()
+            .unwrap()
+            .seen
+            .insert(a.to_owned(), b"first".to_vec());
+        assert!(snapshot(&disk).is_none());
+    }
+
+    #[test]
+    fn an_older_snapshot_never_replaces_a_newer_one() {
+        let disk = Disk::default();
+        disk.pending.store(1, Ordering::SeqCst);
+        seen(
+            &disk,
+            "https://cdn.discordapp.com/avatars/1/a.png",
+            b"first",
+        );
+        let (older, _) = snapshot(&disk).unwrap();
+        disk.pending.store(1, Ordering::SeqCst);
+        seen(
+            &disk,
+            "https://cdn.discordapp.com/avatars/2/b.png",
+            b"second",
+        );
+        let (newer, packed) = snapshot(&disk).unwrap();
+        assert!(newer > older);
+        assert_eq!(unpack(&packed).unwrap().len(), 2);
+
+        let mut file = Vec::new();
+        // A newer snapshot that could not be written leaves room for an older one.
+        write_snapshot(&disk, newer, || false);
+        write_snapshot(&disk, older, || {
+            file.push(older);
+            true
+        });
+        write_snapshot(&disk, newer, || {
+            file.push(newer);
+            true
+        });
+        write_snapshot(&disk, older, || {
+            file.push(older);
+            true
+        });
+        assert_eq!(file, [older, newer]);
+    }
+
+    #[test]
+    fn nothing_the_ui_thread_takes_is_held_while_the_cache_is_written() {
+        let disk = Arc::new(Disk::default());
+        disk.pending.store(1, Ordering::SeqCst);
+        seen(
+            &disk,
+            "https://cdn.discordapp.com/avatars/1/a.png",
+            b"first",
+        );
+        let (number, _) = snapshot(&disk).unwrap();
+        let (writing_tx, writing_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let worker = std::thread::spawn({
+            let disk = Arc::clone(&disk);
+            move || {
+                write_snapshot(&disk, number, || {
+                    writing_tx.send(()).unwrap();
+                    // The write takes as long as the test needs.
+                    let _ = done_rx.recv();
+                    true
+                });
+            }
+        });
+        writing_rx.recv().unwrap();
+        // Mid-write: a link can be queued and a picture noted without waiting.
+        disk.pending.fetch_add(1, Ordering::SeqCst);
+        assert!(disk.state.try_lock().is_ok());
+        done_tx.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(*disk.written.lock().unwrap(), number);
     }
 
     #[test]

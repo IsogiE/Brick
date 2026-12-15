@@ -701,6 +701,13 @@ impl StreamsUi {
     }
 
     pub fn repaint_after(&self, active: bool) -> Duration {
+        // On Linux the frame loop is what runs GTK for the player's WebKit
+        // view (`pump_events`, at most eight events a frame) and what times
+        // `poll_playback`'s queued commands, retries and seek checks. A player
+        // parked for another tab is hidden and paused but still depends on
+        // both: its Pause only reaches the page through that pump, and the
+        // page's scripts keep reporting to it. So it keeps this cadence too;
+        // slowing it down needs the player to say when it is idle.
         #[cfg(target_os = "linux")]
         if self.player.is_some() || self.provider_sessions.login_open() {
             return Duration::from_millis(33);

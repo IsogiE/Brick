@@ -31,24 +31,34 @@ pub fn outcome_color(kill: bool, remaining: Option<f64>) -> Color32 {
 }
 
 /// Group normalized review pulls without changing their recording-wide order.
-pub fn encounter_groups(
-    pulls: Vec<crate::warcraftlogs::Pull>,
-) -> Vec<((u64, u64, String), Vec<crate::warcraftlogs::Pull>)> {
-    let mut groups: Vec<((u64, u64, String), Vec<crate::warcraftlogs::Pull>)> = Vec::new();
-    for pull in pulls {
-        let key = (
-            pull.encounter,
-            pull.difficulty,
-            if pull.difficulty == 10 {
-                pull.name.clone()
-            } else {
-                String::new()
-            },
-        );
-        if let Some((_, group)) = groups.iter_mut().find(|(k, _)| *k == key) {
-            group.push(pull);
+/// The pulls can be owned or borrowed: the list that is painted many times a
+/// second groups references and copies nothing but a new group's key.
+pub fn encounter_groups<P: std::borrow::Borrow<crate::warcraftlogs::Pull>>(
+    pulls: impl IntoIterator<Item = P>,
+) -> Vec<((u64, u64, String), Vec<P>)> {
+    let mut groups: Vec<((u64, u64, String), Vec<P>)> = Vec::new();
+    for item in pulls {
+        let pull = item.borrow();
+        let name = if pull.difficulty == 10 {
+            pull.name.as_str()
         } else {
-            groups.push((key, vec![pull]));
+            ""
+        };
+        let same = |key: &(u64, u64, String)| {
+            key.0 == pull.encounter && key.1 == pull.difficulty && key.2 == name
+        };
+        // Keys are unique, so the group a pull joins does not depend on where
+        // the search starts; consecutive pulls are usually the same boss.
+        let found = match groups.last() {
+            Some((key, _)) if same(key) => Some(groups.len() - 1),
+            _ => groups.iter().position(|(key, _)| same(key)),
+        };
+        match found {
+            Some(index) => groups[index].1.push(item),
+            None => {
+                let key = (pull.encounter, pull.difficulty, name.to_owned());
+                groups.push((key, vec![item]));
+            }
         }
     }
     groups
@@ -91,27 +101,38 @@ fn pull_start_label(pull: &crate::warcraftlogs::Pull) -> String {
         .unwrap_or_else(|| "Start time unavailable".into())
 }
 
+#[cfg(test)]
 pub fn pull_matches_search(pull: &crate::warcraftlogs::Pull, number: usize, query: &str) -> bool {
-    if query.trim().is_empty() {
-        return true;
+    PullSearch::new(query).matches(pull, number)
+}
+
+/// A pull search prepared once for a whole list: an empty search matches
+/// every pull, and its words are lowercased once rather than for each pull.
+pub struct PullSearch(Option<String>);
+impl PullSearch {
+    pub fn new(query: &str) -> Self {
+        Self((!query.trim().is_empty()).then(|| query.to_lowercase()))
     }
-    let date = pull_start_time(pull.start_ms)
-        .map(|(at, _)| at.date().to_string())
-        .unwrap_or_default();
-    let text = format!(
-        "{} {} {} #{} {} {}",
-        pull.name,
-        pull.report,
-        number,
-        number,
-        pull_start_label(pull),
-        date
-    )
-    .to_lowercase();
-    query
-        .to_lowercase()
-        .split_whitespace()
-        .all(|word| text.contains(word))
+
+    pub fn matches(&self, pull: &crate::warcraftlogs::Pull, number: usize) -> bool {
+        let Some(words) = &self.0 else {
+            return true;
+        };
+        let date = pull_start_time(pull.start_ms)
+            .map(|(at, _)| at.date().to_string())
+            .unwrap_or_default();
+        let text = format!(
+            "{} {} {} #{} {} {}",
+            pull.name,
+            pull.report,
+            number,
+            number,
+            pull_start_label(pull),
+            date
+        )
+        .to_lowercase();
+        words.split_whitespace().all(|word| text.contains(word))
+    }
 }
 
 // Reserve real space for list scrollbars; floating bars cover card outlines.
@@ -246,71 +267,74 @@ pub fn encounter_header(
 ) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), egui::Sense::click());
-    let painter = ui.painter_at(rect);
-    if response.hovered() {
-        painter.rect_filled(rect, 5.0, Color32::from_rgb(33, 38, 47));
-    }
-    let left = rect.left() + 7.0;
-    let right = rect.right() - 8.0;
-    let mut title = egui::text::LayoutJob::simple(
-        pull.name.clone(),
-        egui::FontId::proportional(13.0),
-        TEXT,
-        (rect.width() - 38.0).max(1.0),
-    );
-    title.wrap.max_rows = 1;
-    let galley = ui.fonts_mut(|fonts| fonts.layout_job(title));
-    painter.galley(egui::pos2(left, rect.top() + 5.0), galley, TEXT);
-    let center = egui::pos2(right - 3.0, rect.top() + 13.0);
-    let points = if open {
-        vec![
-            center + egui::vec2(-3.0, -2.0),
-            center + egui::vec2(0.0, 1.0),
-            center + egui::vec2(3.0, -2.0),
-        ]
-    } else {
-        vec![
-            center + egui::vec2(-2.0, -3.0),
-            center + egui::vec2(1.0, 0.0),
-            center + egui::vec2(-2.0, 3.0),
-        ]
-    };
-    painter.add(egui::Shape::line(points, Stroke::new(1.5_f32, MUTED)));
-    let difficulty = difficulty_label(pull.difficulty).unwrap_or("Raid");
-    painter.text(
-        egui::pos2(left, rect.top() + 36.0),
-        egui::Align2::LEFT_CENTER,
-        format!(
-            "{difficulty} · {count} {}",
-            if pull.difficulty == 10 {
-                if count == 1 {
-                    "segment"
+    // A fixed height again: off-screen headers keep their place unpainted.
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter_at(rect);
+        if response.hovered() {
+            painter.rect_filled(rect, 5.0, Color32::from_rgb(33, 38, 47));
+        }
+        let left = rect.left() + 7.0;
+        let right = rect.right() - 8.0;
+        let mut title = egui::text::LayoutJob::simple(
+            pull.name.clone(),
+            egui::FontId::proportional(13.0),
+            TEXT,
+            (rect.width() - 38.0).max(1.0),
+        );
+        title.wrap.max_rows = 1;
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(title));
+        painter.galley(egui::pos2(left, rect.top() + 5.0), galley, TEXT);
+        let center = egui::pos2(right - 3.0, rect.top() + 13.0);
+        let points = if open {
+            vec![
+                center + egui::vec2(-3.0, -2.0),
+                center + egui::vec2(0.0, 1.0),
+                center + egui::vec2(3.0, -2.0),
+            ]
+        } else {
+            vec![
+                center + egui::vec2(-2.0, -3.0),
+                center + egui::vec2(1.0, 0.0),
+                center + egui::vec2(-2.0, 3.0),
+            ]
+        };
+        painter.add(egui::Shape::line(points, Stroke::new(1.5_f32, MUTED)));
+        let difficulty = difficulty_label(pull.difficulty).unwrap_or("Raid");
+        painter.text(
+            egui::pos2(left, rect.top() + 36.0),
+            egui::Align2::LEFT_CENTER,
+            format!(
+                "{difficulty} · {count} {}",
+                if pull.difficulty == 10 {
+                    if count == 1 {
+                        "segment"
+                    } else {
+                        "segments"
+                    }
+                } else if count == 1 {
+                    "pull"
                 } else {
-                    "segments"
+                    "pulls"
                 }
-            } else if count == 1 {
-                "pull"
-            } else {
-                "pulls"
-            }
-        ),
-        egui::FontId::proportional(10.0),
-        MUTED,
-    );
-    let status = if pull.difficulty == 10 {
-        String::new()
-    } else if killed {
-        "Killed".into()
-    } else {
-        best.map(|hp| format!("Best {hp:.1}%")).unwrap_or_default()
-    };
-    painter.text(
-        egui::pos2(right, rect.top() + 36.0),
-        egui::Align2::RIGHT_CENTER,
-        status,
-        egui::FontId::proportional(10.0),
-        outcome_color(killed, best),
-    );
+            ),
+            egui::FontId::proportional(10.0),
+            MUTED,
+        );
+        let status = if pull.difficulty == 10 {
+            String::new()
+        } else if killed {
+            "Killed".into()
+        } else {
+            best.map(|hp| format!("Best {hp:.1}%")).unwrap_or_default()
+        };
+        painter.text(
+            egui::pos2(right, rect.top() + 36.0),
+            egui::Align2::RIGHT_CENTER,
+            status,
+            egui::FontId::proportional(10.0),
+            outcome_color(killed, best),
+        );
+    }
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::Button,
@@ -328,7 +352,13 @@ pub fn encounter_header(
         )
     });
     response
-        .on_hover_text(RichText::new(encounter_label(pull)).size(12.0).color(TEXT))
+        // `on_hover_text`, with its label built only when the tooltip shows.
+        .on_hover_ui(|ui| {
+            ui.set_max_width(ui.spacing().tooltip_width);
+            ui.add(egui::Label::new(
+                RichText::new(encounter_label(pull)).size(12.0).color(TEXT),
+            ));
+        })
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -354,28 +384,6 @@ pub fn pull(
 ) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), egui::Sense::click());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(
-        rect,
-        5.0,
-        if selected {
-            SOFT
-        } else if response.hovered() {
-            Color32::from_rgb(37, 43, 53)
-        } else {
-            Color32::from_rgb(26, 30, 38)
-        },
-    );
-    if selected {
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                rect.left_top() + egui::vec2(0.0, 5.0),
-                rect.left_bottom() + egui::vec2(3.0, -5.0),
-            ),
-            2.0,
-            ACCENT,
-        );
-    }
     let dungeon = pull.difficulty == 10;
     let outcome = if dungeon {
         MUTED
@@ -383,86 +391,114 @@ pub fn pull(
         outcome_color(pull.kill, pull.remaining)
     };
     let seconds = (pull.end_ms - pull.start_ms).max(0) / 1000;
-    let result = if dungeon {
-        "M+".into()
-    } else if pull.kill {
-        "Killed".into()
-    } else {
-        pull.remaining
-            .map(|r| format!("{r:.1}%"))
-            .unwrap_or_else(|| "—".into())
+    let result = || -> String {
+        if dungeon {
+            "M+".into()
+        } else if pull.kill {
+            "Killed".into()
+        } else {
+            pull.remaining
+                .map(|r| format!("{r:.1}%"))
+                .unwrap_or_else(|| "—".into())
+        }
     };
-    let left = rect.left() + 10.0;
-    let right = rect.right() - 10.0;
-    painter.text(
-        egui::pos2(left, rect.top() + 15.0),
-        egui::Align2::LEFT_CENTER,
-        format!("#{number}   {}:{:02}", seconds / 60, seconds % 60),
-        egui::FontId::proportional(12.0),
-        TEXT,
-    );
-    painter.text(
-        egui::pos2(right, rect.top() + 15.0),
-        egui::Align2::RIGHT_CENTER,
-        &result,
-        egui::FontId::proportional(12.0),
-        outcome,
-    );
-    let phase = if dungeon {
-        String::new()
-    } else {
-        pull.last_phase.map(|p| format!("P{p}")).unwrap_or_default()
-    };
-    painter.text(
-        egui::pos2(right - 62.0, rect.top() + 15.0),
-        egui::Align2::RIGHT_CENTER,
-        phase,
-        egui::FontId::proportional(10.0),
-        MUTED,
-    );
-    painter.text(
-        egui::pos2(left, rect.top() + 34.0),
-        egui::Align2::LEFT_CENTER,
-        match timing {
-            PullTiming::Verified => pull_start_label(pull),
-            PullTiming::Estimated => format!("≈ {}", pull_start_label(pull)),
-        },
-        egui::FontId::proportional(10.0),
-        MUTED,
-    );
-    // A best marker does not change the outcome color or compete with selection.
-    if best && !pull.kill && !dungeon {
-        painter.circle_filled(egui::pos2(right - 2.0, rect.top() + 34.0), 2.0, outcome);
-    }
-    painter.rect_stroke(
-        rect,
-        5.0,
-        Stroke::new(1.0_f32, if selected { ACCENT } else { BORDER }),
-        egui::StrokeKind::Inside,
-    );
-    if let Some(remaining) = if dungeon {
-        None
-    } else if pull.kill {
-        Some(0.0)
-    } else {
-        pull.remaining.filter(|hp| hp.is_finite())
-    } {
-        let track = egui::Rect::from_min_size(
-            egui::pos2(left, rect.bottom() - 5.0),
-            egui::vec2((right - left).max(0.0), 3.0),
-        );
-        painter.rect_filled(track, 1.5, outcome.gamma_multiply(0.20));
+    // The card's height is fixed, so a long list keeps its layout while only
+    // the cards on screen format and lay out their text.
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter_at(rect);
         painter.rect_filled(
-            egui::Rect::from_min_size(
-                track.min,
-                egui::vec2(
-                    track.width() * ((100.0 - remaining) / 100.0).clamp(0.0, 1.0) as f32,
-                    3.0,
+            rect,
+            5.0,
+            if selected {
+                SOFT
+            } else if response.hovered() {
+                Color32::from_rgb(37, 43, 53)
+            } else {
+                Color32::from_rgb(26, 30, 38)
+            },
+        );
+        if selected {
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    rect.left_top() + egui::vec2(0.0, 5.0),
+                    rect.left_bottom() + egui::vec2(3.0, -5.0),
                 ),
-            ),
-            1.5,
+                2.0,
+                ACCENT,
+            );
+        }
+        let left = rect.left() + 10.0;
+        let right = rect.right() - 10.0;
+        painter.text(
+            egui::pos2(left, rect.top() + 15.0),
+            egui::Align2::LEFT_CENTER,
+            format!("#{number}   {}:{:02}", seconds / 60, seconds % 60),
+            egui::FontId::proportional(12.0),
+            TEXT,
+        );
+        painter.text(
+            egui::pos2(right, rect.top() + 15.0),
+            egui::Align2::RIGHT_CENTER,
+            result(),
+            egui::FontId::proportional(12.0),
             outcome,
         );
+        let phase = if dungeon {
+            String::new()
+        } else {
+            pull.last_phase.map(|p| format!("P{p}")).unwrap_or_default()
+        };
+        painter.text(
+            egui::pos2(right - 62.0, rect.top() + 15.0),
+            egui::Align2::RIGHT_CENTER,
+            phase,
+            egui::FontId::proportional(10.0),
+            MUTED,
+        );
+        painter.text(
+            egui::pos2(left, rect.top() + 34.0),
+            egui::Align2::LEFT_CENTER,
+            match timing {
+                PullTiming::Verified => pull_start_label(pull),
+                PullTiming::Estimated => format!("≈ {}", pull_start_label(pull)),
+            },
+            egui::FontId::proportional(10.0),
+            MUTED,
+        );
+        // A best marker does not change the outcome color or compete with selection.
+        if best && !pull.kill && !dungeon {
+            painter.circle_filled(egui::pos2(right - 2.0, rect.top() + 34.0), 2.0, outcome);
+        }
+        painter.rect_stroke(
+            rect,
+            5.0,
+            Stroke::new(1.0_f32, if selected { ACCENT } else { BORDER }),
+            egui::StrokeKind::Inside,
+        );
+        if let Some(remaining) = if dungeon {
+            None
+        } else if pull.kill {
+            Some(0.0)
+        } else {
+            pull.remaining.filter(|hp| hp.is_finite())
+        } {
+            let track = egui::Rect::from_min_size(
+                egui::pos2(left, rect.bottom() - 5.0),
+                egui::vec2((right - left).max(0.0), 3.0),
+            );
+            painter.rect_filled(track, 1.5, outcome.gamma_multiply(0.20));
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    track.min,
+                    egui::vec2(
+                        track.width() * ((100.0 - remaining) / 100.0).clamp(0.0, 1.0) as f32,
+                        3.0,
+                    ),
+                ),
+                1.5,
+                outcome,
+            );
+        }
     }
     response.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -474,7 +510,7 @@ pub fn pull(
                 pull.name,
                 if dungeon { "segment" } else { "pull" },
                 number,
-                result,
+                result(),
                 pull_start_label(pull)
             ),
         )
@@ -672,6 +708,120 @@ mod tests {
                 .reduce(f64::min),
             Some(0.0)
         );
+    }
+    #[test]
+    fn borrowed_pulls_group_exactly_like_owned_pulls() {
+        let mut pulls = Vec::new();
+        for (index, (encounter, difficulty, name)) in [
+            (1, 5, "Boss"),
+            (1, 5, "Boss renamed"),
+            (2, 5, "Other"),
+            (1, 4, "Boss"),
+            (0, 10, "Dungeon"),
+            (1, 5, "Boss"),
+            (0, 10, "Another dungeon"),
+            (0, 10, "Dungeon"),
+            (2, 5, "Other"),
+            (0, 10, ""),
+            (0, 5, ""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut pull = pull("report", index as u64 + 1, difficulty, index as i64 * 1_000);
+            pull.encounter = encounter;
+            pull.name = name.into();
+            pulls.push(pull);
+        }
+        let owned = encounter_groups(pulls.clone());
+        let borrowed = encounter_groups(&pulls);
+        assert_eq!(owned.len(), 7);
+        assert_eq!(owned.len(), borrowed.len());
+        for ((owned_key, owned), (borrowed_key, borrowed)) in owned.iter().zip(&borrowed) {
+            assert_eq!(owned_key, borrowed_key);
+            assert_eq!(
+                owned.iter().map(|pull| pull.id).collect::<Vec<_>>(),
+                borrowed.iter().map(|pull| pull.id).collect::<Vec<_>>()
+            );
+        }
+        // Recording order within and between groups, first appearance first.
+        let ids: Vec<Vec<u64>> = borrowed
+            .iter()
+            .map(|(_, group)| group.iter().map(|pull| pull.id).collect())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                vec![1, 2, 6],
+                vec![3, 9],
+                vec![4],
+                vec![5, 8],
+                vec![7],
+                vec![10],
+                vec![11]
+            ]
+        );
+        assert_eq!(borrowed[3].0, (0, 10, "Dungeon".to_string()));
+        assert_eq!(borrowed[0].0, (1, 5, String::new()));
+    }
+    #[test]
+    fn off_screen_cards_keep_their_place_without_being_painted() {
+        let pulls: Vec<_> = (0..40)
+            .map(|index| pull("report", index + 1, 5, index as i64 * 300_000))
+            .collect();
+        let ctx = egui::Context::default();
+        let mut rects = Vec::new();
+        let mut output = None;
+        for _ in 0..2 {
+            rects.clear();
+            output = Some(ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(320.0, 300.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        rects.push(encounter_header(ui, &pulls[0], 40, None, false, true).rect);
+                        for (index, pull) in pulls.iter().enumerate() {
+                            let card = super::pull(
+                                ui,
+                                pull,
+                                index + 1,
+                                false,
+                                false,
+                                PullTiming::Verified,
+                            );
+                            rects.push(card.rect);
+                        }
+                    });
+                },
+            ));
+        }
+        // Every card, painted or not, takes the same fixed slot.
+        assert_eq!(rects.len(), 41);
+        let stride = rects[1].top() - rects[0].top();
+        assert!(stride >= 54.0);
+        for (index, rect) in rects.iter().enumerate() {
+            assert_eq!(rect.height(), 54.0);
+            assert_eq!(rect.width(), rects[0].width());
+            assert!((rect.top() - (rects[0].top() + index as f32 * stride)).abs() < 0.01);
+        }
+        let painted: Vec<String> = output
+            .unwrap()
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .filter(|text| text.starts_with('#'))
+            .collect();
+        assert!(painted.iter().any(|text| text.starts_with("#1 ")));
+        assert!(!painted.is_empty() && painted.len() < 10, "{painted:?}");
+        assert!(!painted.iter().any(|text| text.starts_with("#40 ")));
     }
     #[test]
     fn difficulties_stay_distinct_and_are_labelled() {

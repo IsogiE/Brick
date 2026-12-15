@@ -1,4 +1,5 @@
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, HashMap, HashSet},
     sync::mpsc,
     time::{Duration, Instant},
@@ -12,14 +13,14 @@ use crate::{
     art_ui::{self, ArtUi},
     attendance_ui::{
         calendar_popup, draw_name_cell, first_absence, format_date, grouped, month_name,
-        paint_cross, parse_date, weekday_short, AttendanceUi, Kind, Line, GROUP_HEIGHT, LATE_TEXT,
-        NAME_WIDTH, OUT_TEXT, OWN_ROW, ROW_HEIGHT,
+        paint_cross, parse_date, shows, weekday_short, AttendanceUi, Kind, Line, GROUP_HEIGHT,
+        LATE_TEXT, NAME_WIDTH, OUT_TEXT, OWN_ROW, ROW_HEIGHT,
     },
     discord_auth, download,
     guild_ui::{
         append, arrow, bar_button, class_color, clipped, control_row, get, line_color, pill,
-        short_raid, single, text_at, token, CharacterRow, CharactersView, MemberCharacters,
-        CONTROL_HEIGHT, MAX_ERROR_BYTES,
+        short_raid, single, text_at, token, Answer, CharacterRow, CharactersView, MemberCharacters,
+        RaidInstance, CONTROL_HEIGHT, MAX_ERROR_BYTES,
     },
     presence::{self, Roster, RosterMember},
     ui::{
@@ -233,11 +234,14 @@ pub struct PlannerUi {
 /// Everything a raid column reads besides the plan itself.
 pub(crate) struct Context<'a> {
     characters: HashMap<&'a str, &'a MemberCharacters>,
-    raid_names: HashMap<u64, &'a str>,
+    raids: &'a [RaidInstance],
     attendance: &'a AttendanceUi,
     pub week: Option<Date>,
     current: bool,
     first_week: Option<Date>,
+    /// The shown reset's nights as absences spell them, each written out the
+    /// first time a raid on that night asks.
+    nights: [OnceCell<String>; 7],
 }
 
 impl<'a> Context<'a> {
@@ -255,19 +259,29 @@ impl<'a> Context<'a> {
                         .collect()
                 })
                 .unwrap_or_default(),
-            raid_names: characters
-                .map(|view| {
-                    view.raids
-                        .iter()
-                        .map(|raid| (raid.id, raid.name.as_str()))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            raids: characters.map_or(&[][..], |view| view.raids.as_slice()),
             attendance,
             week: parse_date(&view.week),
             current: view.week == view.current_week,
             first_week: parse_date(&view.current_week),
+            nights: Default::default(),
         }
+    }
+
+    /// The date of the raid's night, as absences spell it.
+    fn night_key(&self, raid: &PlannedRaid) -> Option<&str> {
+        let week = self.week?;
+        // The same night `PlannedRaid::night` picks: an unknown day is the reset's first.
+        let offset = NIGHTS.iter().position(|day| *day == raid.day).unwrap_or(0);
+        Some(self.nights[offset].get_or_init(|| format_date(raid.night(week))))
+    }
+
+    /// The instance's name; the last one listed wins when an id repeats.
+    fn raid_name(&self, id: u64) -> Option<&'a str> {
+        self.raids
+            .iter()
+            .rfind(|raid| raid.id == id)
+            .map(|raid| raid.name.as_str())
     }
 
     pub(crate) fn character(&self, user_id: &str, key: &str) -> Option<&CharacterRow> {
@@ -279,13 +293,13 @@ impl<'a> Context<'a> {
     }
 
     pub(crate) fn absence(&self, user_id: &str, raid: &PlannedRaid) -> Option<Kind> {
-        let night = format_date(raid.night(self.week?));
-        first_absence(self.attendance.absences_of(user_id), &night).map(|absence| absence.kind)
+        let night = self.night_key(raid)?;
+        first_absence(self.attendance.absences_of(user_id), night).map(|absence| absence.kind)
     }
 
     fn absence_text(&self, user_id: &str, raid: &PlannedRaid) -> Option<String> {
-        let night = format_date(raid.night(self.week?));
-        first_absence(self.attendance.absences_of(user_id), &night).map(|absence| absence.cell())
+        let night = self.night_key(raid)?;
+        first_absence(self.attendance.absences_of(user_id), night).map(|absence| absence.cell())
     }
 
     /// Saved to one of the raid's instances on its difficulty this reset.
@@ -338,7 +352,7 @@ impl<'a> Context<'a> {
         let names: Vec<&str> = raid
             .instances
             .iter()
-            .filter_map(|id| self.raid_names.get(id).copied())
+            .filter_map(|id| self.raid_name(*id))
             .map(short_raid)
             .collect();
         if names.is_empty() {
@@ -479,8 +493,13 @@ impl PlannerUi {
         let Some(changed) = self.dirty_at else {
             return;
         };
+        if self.save_rx.is_some() {
+            // The save in flight wakes egui when it ends; the next one starts
+            // from that frame, so nothing has to poll for it.
+            return;
+        }
         let waited = changed.elapsed();
-        if waited < SAVE_DELAY || self.save_rx.is_some() {
+        if waited < SAVE_DELAY {
             ctx.request_repaint_after(
                 SAVE_DELAY
                     .saturating_sub(waited)
@@ -493,13 +512,13 @@ impl PlannerUi {
         };
         self.dirty_at = None;
         let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
+        let answer = Answer::new(tx, ctx);
         let week = view.week.clone();
         let revision = view.revision;
         let raids = self.raids.clone();
         crate::guild::spawn(move || {
-            let _ = tx.send(save_plan(&week, revision, &raids));
-            ctx.request_repaint();
+            let result = save_plan(&week, revision, &raids);
+            answer.send(result);
         });
         self.save_rx = Some(rx);
     }
@@ -508,11 +527,11 @@ impl PlannerUi {
     /// by difficulty. Returns the week clicked.
     fn draw_strip(&mut self, ui: &mut egui::Ui, enabled: bool) -> Option<String> {
         let view = self.view.as_ref()?;
-        let shown = view.week.clone();
-        let current = view.current_week.clone();
-        let schedule = view.schedule.clone();
+        let shown = view.week.as_str();
+        let current = view.current_week.as_str();
+        let schedule = &view.schedule;
         let mut clicked = None;
-        let follow = self.strip_week.as_deref() != Some(shown.as_str());
+        let follow = self.strip_week.as_deref() != Some(shown);
         let nudge = std::mem::take(&mut self.strip_nudge);
         let (can_back, can_forward) = self.strip_room;
         let mut step = 0.0;
@@ -551,7 +570,7 @@ impl PlannerUi {
                             }
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                for entry in &schedule {
+                                for entry in schedule {
                                     let Some(week) = parse_date(&entry.week) else {
                                         continue;
                                     };
@@ -578,7 +597,7 @@ impl PlannerUi {
                                             egui::StrokeKind::Inside,
                                         );
                                     }
-                                    let past = entry.week < current;
+                                    let past = entry.week.as_str() < current;
                                     let color = if entry.week == current {
                                         info_accent()
                                     } else if past {
@@ -645,7 +664,9 @@ impl PlannerUi {
             self.strip_nudge = step;
             ui.ctx().request_repaint();
         }
-        self.strip_week = Some(shown);
+        if follow {
+            self.strip_week = Some(shown.to_owned());
+        }
         clicked
     }
 
@@ -854,7 +875,7 @@ impl PlannerUi {
                     roster_notice(ui, problem);
                     ui.add_space(12.0);
                 }
-                let Some(view) = self.view.clone() else {
+                let Some(view) = self.view.as_ref() else {
                     if self.view_rx.is_some() {
                         busy_indicator(ui, 20.0, info_accent());
                     }
@@ -871,7 +892,7 @@ impl PlannerUi {
                     });
                     return;
                 }
-                let context = Context::new(&view, characters, attendance);
+                let context = Context::new(view, characters, attendance);
                 let members: Vec<&RosterMember> =
                     roster.officers.iter().chain(&roster.raiders).collect();
                 let editing = self.editing && can_edit;
@@ -917,20 +938,19 @@ impl PlannerUi {
         characters: Option<&CharactersView>,
         attendance: &AttendanceUi,
     ) {
-        let (Some(view), Some(art)) = (self.view.clone(), self.art.as_mut()) else {
+        let (Some(view), Some(art)) = (self.view.as_ref(), self.art.as_mut()) else {
             return;
         };
         let index = art.raid;
-        let context = Context::new(&view, characters, attendance);
+        let context = Context::new(view, characters, attendance);
         let members: Vec<&RosterMember> = roster.officers.iter().chain(&roster.raiders).collect();
-        let mut raid = self.raids[index].clone();
-        let others: Vec<&PlannedRaid> = self
-            .raids
-            .iter()
-            .enumerate()
-            .filter(|(other, _)| *other != index)
-            .map(|(_, raid)| raid)
-            .collect();
+        // The screen works on the raid itself: it changes the raid only when
+        // it reports a change, so there is nothing to copy back.
+        let (before, rest) = self.raids.split_at_mut(index);
+        let Some((raid, after)) = rest.split_first_mut() else {
+            return;
+        };
+        let others: Vec<&PlannedRaid> = before.iter().chain(after.iter()).collect();
         let max_height = ui.available_height().max(0.0);
         let mut outcome = art_ui::Outcome::default();
         egui::ScrollArea::vertical()
@@ -947,7 +967,7 @@ impl PlannerUi {
                 outcome = art_ui::draw(
                     ui,
                     art,
-                    &mut raid,
+                    raid,
                     Some(index + 1),
                     &others,
                     &members,
@@ -956,7 +976,6 @@ impl PlannerUi {
                 );
             });
         if outcome.changed {
-            self.raids[index] = raid;
             self.dirty_at = Some(Instant::now());
             self.save_error = None;
         }
@@ -1188,12 +1207,12 @@ fn totals(raid: &PlannedRaid, members: &[&RosterMember], context: &Context) -> T
             if let Some(index) = token(class) {
                 tokens[index] += 1;
             }
-            classes.insert(class.to_owned());
+            classes.insert(class);
         }
     }
     let missing = BUFFS
         .iter()
-        .filter(|(_, by)| !by.iter().any(|class| classes.contains(*class)))
+        .filter(|(_, by)| !by.iter().any(|class| classes.contains(class)))
         .map(|(name, _)| *name)
         .collect();
     Totals {
@@ -1491,86 +1510,51 @@ fn draw_pick(
     context: &Context,
     editing: bool,
 ) -> bool {
+    // Everything painted here stays inside the cell, so a cell scrolled out of
+    // view paints nothing. Its picker is still registered while editing: an
+    // open menu belongs to it wherever the cell has scrolled.
+    let visible = shows(ui, cell);
+    if !visible && !editing {
+        return false;
+    }
     let absence = context.absence(&member.user_id, raid);
     if absence == Some(Kind::Out) {
-        let text = context
-            .absence_text(&member.user_id, raid)
-            .unwrap_or_else(|| "Out".into());
-        let galley = clipped(ui, single(&text, 12.0, OUT_TEXT), cell.width() - 12.0);
-        ui.painter().galley(
-            egui::pos2(cell.left() + 8.0, cell.center().y - galley.size().y / 2.0),
-            galley,
-            OUT_TEXT,
-        );
+        if visible {
+            let text = context
+                .absence_text(&member.user_id, raid)
+                .unwrap_or_else(|| "Out".into());
+            let galley = clipped(ui, single(&text, 12.0, OUT_TEXT), cell.width() - 12.0);
+            ui.painter().galley(
+                egui::pos2(cell.left() + 8.0, cell.center().y - galley.size().y / 2.0),
+                galley,
+                OUT_TEXT,
+            );
+        }
         return false;
     }
     let field = egui::Rect::from_center_size(cell.center(), egui::vec2(cell.width(), 26.0));
-    let pick = raid
-        .pick(&member.user_id)
-        .and_then(|key| context.character(&member.user_id, key));
-    let saved = pick.is_some_and(|character| context.saved(character, raid));
     let response = if editing {
         let response = ui.interact(
             field,
             ui.id().with(("pick", &member.user_id)),
             egui::Sense::click(),
         );
-        let fill = if response.hovered() {
-            Color32::from_rgb(46, 51, 60)
-        } else {
-            FIELD_FILL
-        };
-        ui.painter()
-            .rect_filled(field, egui::CornerRadius::same(6), fill);
+        if visible {
+            let fill = if response.hovered() {
+                Color32::from_rgb(46, 51, 60)
+            } else {
+                FIELD_FILL
+            };
+            ui.painter()
+                .rect_filled(field, egui::CornerRadius::same(6), fill);
+        }
         Some(response)
     } else {
         None
     };
-    if saved {
-        ui.painter().rect_stroke(
-            field,
-            egui::CornerRadius::same(6),
-            Stroke::new(1.0_f32, SAVED),
-            egui::StrokeKind::Inside,
-        );
+    if visible {
+        paint_pick(ui, field, raid, member, context, absence);
     }
-
-    // Right side first, so the name is cut to what is left.
-    let mut right = field.right() - 8.0;
-    let tag = |ui: &egui::Ui, right: &mut f32, text: &str, size: f32, color: Color32| {
-        let galley = ui.fonts_mut(|fonts| fonts.layout_job(single(text, size, color)));
-        let pos = egui::pos2(*right - galley.size().x, cap_centred(&galley, size, field));
-        *right = pos.x - 6.0;
-        ui.painter().galley(pos, galley, color);
-    };
-    if let Some(ilvl) = pick.and_then(|character| character.ilvl) {
-        tag(ui, &mut right, &ilvl.to_string(), 12.0, muted_text());
-    }
-    if saved {
-        tag(ui, &mut right, "Saved", 11.0, SAVED);
-    }
-    if absence == Some(Kind::Late) {
-        tag(ui, &mut right, "Late", 11.0, LATE_TEXT);
-    }
-    let (name, color) = match (raid.pick(&member.user_id), pick) {
-        (_, Some(character)) => (
-            character.name.clone(),
-            character
-                .class
-                .as_deref()
-                .map_or_else(secondary_text, class_color),
-        ),
-        (Some(_), None) => ("Unavailable".to_owned(), muted_text()),
-        (None, None) => ("–".to_owned(), muted_text()),
-    };
-    let galley = clipped(
-        ui,
-        single(&name, 13.0, color),
-        (right - field.left() - 10.0).max(20.0),
-    );
-    let top = cap_centred(&galley, 13.0, field);
-    ui.painter()
-        .galley(egui::pos2(field.left() + 8.0, top), galley, color);
 
     let Some(response) = response else {
         return false;
@@ -1621,6 +1605,66 @@ fn draw_pick(
             }
         });
     changed
+}
+
+/// The picked character in its field: name, item level and what stands in the way.
+fn paint_pick(
+    ui: &egui::Ui,
+    field: egui::Rect,
+    raid: &PlannedRaid,
+    member: &RosterMember,
+    context: &Context,
+    absence: Option<Kind>,
+) {
+    let pick = raid
+        .pick(&member.user_id)
+        .and_then(|key| context.character(&member.user_id, key));
+    let saved = pick.is_some_and(|character| context.saved(character, raid));
+    if saved {
+        ui.painter().rect_stroke(
+            field,
+            egui::CornerRadius::same(6),
+            Stroke::new(1.0_f32, SAVED),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    // Right side first, so the name is cut to what is left.
+    let mut right = field.right() - 8.0;
+    let tag = |ui: &egui::Ui, right: &mut f32, text: &str, size: f32, color: Color32| {
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(single(text, size, color)));
+        let pos = egui::pos2(*right - galley.size().x, cap_centred(&galley, size, field));
+        *right = pos.x - 6.0;
+        ui.painter().galley(pos, galley, color);
+    };
+    if let Some(ilvl) = pick.and_then(|character| character.ilvl) {
+        tag(ui, &mut right, &ilvl.to_string(), 12.0, muted_text());
+    }
+    if saved {
+        tag(ui, &mut right, "Saved", 11.0, SAVED);
+    }
+    if absence == Some(Kind::Late) {
+        tag(ui, &mut right, "Late", 11.0, LATE_TEXT);
+    }
+    let (name, color) = match (raid.pick(&member.user_id), pick) {
+        (_, Some(character)) => (
+            character.name.as_str(),
+            character
+                .class
+                .as_deref()
+                .map_or_else(secondary_text, class_color),
+        ),
+        (Some(_), None) => ("Unavailable", muted_text()),
+        (None, None) => ("–", muted_text()),
+    };
+    let galley = clipped(
+        ui,
+        single(name, 13.0, color),
+        (right - field.left() - 10.0).max(20.0),
+    );
+    let top = cap_centred(&galley, 13.0, field);
+    ui.painter()
+        .galley(egui::pos2(field.left() + 8.0, top), galley, color);
 }
 
 fn fill_mains(raid: &mut PlannedRaid, characters: Option<&CharactersView>) {
@@ -1925,6 +1969,191 @@ mod tests {
             assert_eq!(format_date(reset_of(parse_date(day).unwrap())), reset);
         }
         assert_eq!(long_date(parse_date("2026-11-04").unwrap()), "Wed 4 Nov");
+    }
+
+    fn planned(day: &str) -> PlannedRaid {
+        PlannedRaid {
+            name: None,
+            end: None,
+            difficulty: Difficulty::Heroic,
+            mode: Mode::Farm,
+            day: day.into(),
+            start: None,
+            instances: Vec::new(),
+            picks: BTreeMap::new(),
+            groups: BTreeMap::new(),
+        }
+    }
+
+    fn week_view(week: &str) -> PlanView {
+        PlanView {
+            week: week.into(),
+            current_week: week.into(),
+            available: true,
+            ..PlanView::default()
+        }
+    }
+
+    fn roster_member(user_id: &str) -> RosterMember {
+        RosterMember {
+            user_id: user_id.into(),
+            name: format!("Member {user_id}"),
+            avatar: None,
+            raid_role: None,
+            role: "raider".into(),
+            online: false,
+            last_seen_at: None,
+            app_version: None,
+            platform: None,
+        }
+    }
+
+    #[test]
+    fn an_absence_is_read_on_the_raids_own_night() {
+        use crate::attendance_ui::{Absence, AttendanceView, MemberAbsences};
+        let absence = |kind, day: &str, note: &str| Absence {
+            kind,
+            from: day.into(),
+            to: day.into(),
+            note: note.into(),
+        };
+        let attendance = AttendanceUi::with_absences(
+            AttendanceView {
+                available: true,
+                raid_days: Vec::new(),
+                raid_nights: None,
+                members: vec![
+                    MemberAbsences {
+                        user_id: "1".into(),
+                        absences: vec![absence(Kind::Out, "2026-11-05", "Holiday")],
+                    },
+                    MemberAbsences {
+                        user_id: "me".into(),
+                        absences: vec![absence(Kind::Out, "2026-11-04", "")],
+                    },
+                ],
+            },
+            "me",
+            vec![absence(Kind::Late, "2026-11-10", "20:00")],
+        );
+        let view = week_view("2026-11-04");
+        let context = Context::new(&view, None, &attendance);
+        let week = parse_date("2026-11-04").unwrap();
+
+        // Every night of the reset, and a day the planner does not know.
+        for day in NIGHTS.iter().copied().chain(["", "someday"]) {
+            let raid = planned(day);
+            assert_eq!(
+                context.night_key(&raid),
+                Some(format_date(raid.night(week)).as_str()),
+                "{day}"
+            );
+        }
+
+        // The same context follows a raid whose night changes mid-frame.
+        let mut raid = planned("thu");
+        assert_eq!(context.absence("1", &raid), Some(Kind::Out));
+        assert_eq!(
+            context.absence_text("1", &raid).as_deref(),
+            Some("Out · Holiday")
+        );
+        assert_eq!(context.absence("2", &raid), None);
+        raid.day = "fri".into();
+        assert_eq!(context.absence("1", &raid), None);
+        // Your own absences are your edits, not what the server last had.
+        raid.day = "wed".into();
+        assert_eq!(context.absence("me", &raid), None);
+        raid.day = "tue".into();
+        assert_eq!(context.absence("me", &raid), Some(Kind::Late));
+
+        // Without a reset there is no night to look up.
+        let unknown = week_view("");
+        let context = Context::new(&unknown, None, &attendance);
+        assert_eq!(context.night_key(&raid), None);
+        assert_eq!(context.absence("me", &raid), None);
+    }
+
+    #[test]
+    fn instances_are_named_from_the_characters_view() {
+        let characters: CharactersView = serde_json::from_str(
+            r#"{"raids":[{"id":1,"name":"The First"},{"id":2,"name":"Second"},{"id":1,"name":"The Last"}]}"#,
+        )
+        .unwrap();
+        let attendance = AttendanceUi::default();
+        let view = week_view("2026-11-04");
+        let context = Context::new(&view, Some(&characters), &attendance);
+        let mut raid = planned("wed");
+        assert_eq!(context.instances(&raid), "No instance");
+        // An id listed twice is named by its last entry; an unknown id is skipped.
+        raid.instances = vec![2, 7, 1];
+        assert_eq!(context.instances(&raid), "Second, Last");
+        assert_eq!(
+            Context::new(&view, None, &attendance).instances(&raid),
+            "No instance"
+        );
+    }
+
+    #[test]
+    fn a_cell_out_of_view_paints_nothing_but_keeps_its_picker() {
+        let attendance = AttendanceUi::default();
+        let view = week_view("2026-11-04");
+        let context = Context::new(&view, None, &attendance);
+        let member = roster_member("1");
+        let cell =
+            egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(RAID_WIDTH, ROW_HEIGHT));
+        let away = egui::Rect::from_min_size(egui::pos2(600.0, 600.0), egui::vec2(50.0, 50.0));
+        let texts = |clip: egui::Rect, editing: bool| {
+            let ctx = egui::Context::default();
+            let mut raid = planned("wed");
+            let mut registered = false;
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_clip_rect(clip);
+                assert!(!draw_pick(ui, cell, &mut raid, &member, &context, editing));
+                registered = ui
+                    .ctx()
+                    .read_response(ui.id().with(("pick", &member.user_id)))
+                    .is_some();
+            });
+            let texts = output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(shape.shape, egui::epaint::Shape::Text(_)))
+                .count();
+            (texts, output.shapes.len(), registered)
+        };
+        // In view: the empty pick's dash, and while editing its field too.
+        assert_eq!(texts(cell.expand(40.0), false), (1, 1, false));
+        assert_eq!(texts(cell.expand(40.0), true), (1, 2, true));
+        // Out of view: nothing painted, but an officer's picker is still there.
+        assert_eq!(texts(away, false), (0, 0, false));
+        assert_eq!(texts(away, true), (0, 0, true));
+    }
+
+    #[test]
+    fn a_save_in_flight_is_not_polled_for() {
+        let ctx = egui::Context::default();
+        let mut ui = PlannerUi::default();
+        let (_tx, rx) = mpsc::channel();
+        ui.save_rx = Some(rx);
+        ui.dirty_at = Some(Instant::now());
+        let mut delay = Duration::ZERO;
+        for _ in 0..5 {
+            let output = ctx.run_ui(egui::RawInput::default(), |_| ui.poll(&ctx));
+            delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        // The worker wakes egui when the save ends; nothing else is scheduled.
+        assert_eq!(delay, Duration::MAX);
+        assert!(ui.save_rx.is_some());
+        assert!(ui.dirty_at.is_some());
+
+        // With no save in flight, an edit waits out its delay and no longer.
+        ui.save_rx = None;
+        ui.dirty_at = Some(Instant::now());
+        let output = ctx.run_ui(egui::RawInput::default(), |_| ui.poll(&ctx));
+        let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(delay <= SAVE_DELAY);
+        assert!(delay >= Duration::from_millis(100));
+        assert!(ui.dirty_at.is_some());
     }
 
     #[test]

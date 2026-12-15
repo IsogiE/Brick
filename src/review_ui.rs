@@ -29,6 +29,171 @@ const PHASE: Color32 = Color32::from_rgb(120, 128, 150);
 const NOTES_SYNC: Duration = Duration::from_secs(15);
 const NOTES_RETRY: Duration = Duration::from_secs(30);
 
+/// A value whose every change is counted, so that work derived from it can
+/// be kept until it changes.
+mod revised {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    fn next() -> u64 {
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The value can be read freely, and changed only through `edit`, which
+    /// gives it a new revision: its fields are private to this module.
+    pub(super) struct Revised<T> {
+        value: T,
+        revision: u64,
+    }
+    impl<T> Revised<T> {
+        pub(super) fn new(value: T) -> Self {
+            Self {
+                value,
+                revision: next(),
+            }
+        }
+        /// Never repeated: no other value, and no other state of this value,
+        /// has this number.
+        pub(super) fn revision(&self) -> u64 {
+            self.revision
+        }
+        pub(super) fn edit(&mut self) -> &mut T {
+            self.revision = next();
+            &mut self.value
+        }
+    }
+    impl<T: Default> Default for Revised<T> {
+        fn default() -> Self {
+            Self::new(T::default())
+        }
+    }
+    impl<T> std::ops::Deref for Revised<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.value
+        }
+    }
+    impl<T> From<T> for Revised<T> {
+        fn from(value: T) -> Self {
+            Self::new(value)
+        }
+    }
+    impl<A> FromIterator<A> for Revised<Vec<A>> {
+        fn from_iter<I: IntoIterator<Item = A>>(iter: I) -> Self {
+            Self::new(iter.into_iter().collect())
+        }
+    }
+}
+use revised::Revised;
+
+fn group_slot(group: DefensiveGroup) -> usize {
+    match group {
+        DefensiveGroup::Personal => 0,
+        DefensiveGroup::External => 1,
+        DefensiveGroup::Healing => 2,
+        DefensiveGroup::DamageReduction => 3,
+        DefensiveGroup::Utility => 4,
+    }
+}
+
+/// What the timeline and the Events tab read from the open pull's events,
+/// worked out once for each state of the events and the boss picks rather
+/// than by scanning every event several times on each paint. Each list holds
+/// positions in the events, in their order.
+struct EventView {
+    /// The events' revision, the picks' revision and the encounter.
+    key: (u64, u64, u64),
+    /// Deaths, for their tab.
+    deaths: Vec<usize>,
+    /// Tracked cooldowns of each category, for their tab.
+    defensives: [Vec<usize>; 5],
+    /// Phase changes and picked boss abilities, for the Boss tab.
+    boss_rows: Vec<usize>,
+    /// Picked boss abilities: the timeline's boss row and the Boss tab's count.
+    boss_lane: Vec<usize>,
+    /// The timeline's deaths row.
+    deaths_lane: Vec<usize>,
+    /// The timeline's row for each category.
+    group_lanes: [Vec<usize>; 5],
+    /// Phase changes, drawn across every row.
+    phases: Vec<usize>,
+    /// Whether the log holds any boss ability at all.
+    boss_logged: bool,
+    /// The boss ability picker's entries, and whether each is shown.
+    logged: Vec<(boss_timeline::LoggedAbility, bool)>,
+}
+impl EventView {
+    fn build(key: (u64, u64, u64), events: &[RaidEvent], picks: &BossPicks) -> Self {
+        let encounter = key.2;
+        let mut view = Self {
+            key,
+            deaths: Vec::new(),
+            defensives: Default::default(),
+            boss_rows: Vec::new(),
+            boss_lane: Vec::new(),
+            deaths_lane: Vec::new(),
+            group_lanes: Default::default(),
+            phases: Vec::new(),
+            boss_logged: false,
+            logged: Vec::new(),
+        };
+        for (index, event) in events.iter().enumerate() {
+            match event.kind {
+                EventKind::Deaths => view.deaths.push(index),
+                EventKind::Defensives => {
+                    if let Some(group) = event.group {
+                        view.defensives[group_slot(group)].push(index);
+                    }
+                }
+                EventKind::Boss => {
+                    let shown = picks.shown(encounter, event);
+                    if shown {
+                        view.boss_lane.push(index);
+                    }
+                    if shown || event.phase.is_some() {
+                        view.boss_rows.push(index);
+                    }
+                    view.boss_logged |= event.phase.is_none();
+                }
+            }
+            match event.group {
+                Some(group) => view.group_lanes[group_slot(group)].push(index),
+                None if event.kind == EventKind::Deaths => view.deaths_lane.push(index),
+                None => (),
+            }
+            if event.phase.is_some() {
+                view.phases.push(index);
+            }
+        }
+        view.logged = boss_timeline::logged_abilities(events)
+            .into_iter()
+            .map(|entry| {
+                let shown = picks.shown(encounter, &entry.sample);
+                (entry, shown)
+            })
+            .collect();
+        view
+    }
+
+    /// The rows of an Events tab before its search.
+    fn rows(&self, kind: EventKind, group: DefensiveGroup) -> &[usize] {
+        match kind {
+            EventKind::Deaths => &self.deaths,
+            EventKind::Defensives => &self.defensives[group_slot(group)],
+            EventKind::Boss => &self.boss_rows,
+        }
+    }
+}
+
+/// An Events tab's rows for one search text, kept while it is unchanged.
+struct EventSearch {
+    view: (u64, u64, u64),
+    kind: EventKind,
+    group: DefensiveGroup,
+    search: String,
+    rows: Arc<Vec<usize>>,
+}
+
 static PEER_METADATA_RUNNING: AtomicBool = AtomicBool::new(false);
 struct PeerMetadataPermit;
 impl PeerMetadataPermit {
@@ -226,7 +391,9 @@ pub struct ReviewUi {
     playback: Option<Playback>,
     pull: Option<Pull>,
     kind: EventKind,
-    events: Vec<RaidEvent>,
+    events: Revised<Vec<RaidEvent>>,
+    event_view: Option<Arc<EventView>>,
+    event_search: Option<EventSearch>,
     requested_events: Vec<EventKind>,
     loaded_events: Vec<EventKind>,
     show_all_deaths: bool,
@@ -252,7 +419,7 @@ pub struct ReviewUi {
     provider_seek_generation: Option<u64>,
     provider_seek_pending: bool,
     /// Which logged boss abilities the boss row shows; loaded on first use.
-    boss_picks: Option<BossPicks>,
+    boss_picks: Option<Revised<BossPicks>>,
     boss_picker_open: bool,
     /// The side panel's Notes tab, beside the event kinds.
     notes_tab: bool,
@@ -304,7 +471,9 @@ impl Default for ReviewUi {
             playback: None,
             pull: None,
             kind: EventKind::Deaths,
-            events: Vec::new(),
+            events: Default::default(),
+            event_view: None,
+            event_search: None,
             requested_events: Vec::new(),
             loaded_events: Vec::new(),
             show_all_deaths: false,
@@ -484,7 +653,7 @@ impl ReviewUi {
     }
 
     pub(crate) fn recording_match(&self, stream: &Stream) -> Option<(u64, Result<bool, ()>)> {
-        if self.work.is_some() || self.key != pov_key(stream) || self.last_attempt.is_none() {
+        if self.work.is_some() || !is_pov_key(&self.key, stream) || self.last_attempt.is_none() {
             return None;
         }
         if !self.connected || self.notice.is_some() {
@@ -550,12 +719,12 @@ impl ReviewUi {
         if !self.active || !self.comparing || !seconds.is_finite() {
             return;
         }
-        if self.pull.as_ref().map(pull_key) != selected.as_ref().map(pull_key) {
+        if !same_pull_choice(self.pull.as_ref(), selected.as_ref()) {
             self.cancel_read();
 
             self.pull = selected;
             self.refresh_preferred_alignment();
-            self.events.clear();
+            self.events.edit().clear();
             self.requested_events.clear();
             self.loaded_events.clear();
             self.event_failures.clear();
@@ -597,7 +766,7 @@ impl ReviewUi {
         });
         let known = self.review.as_ref().filter(|review| {
             review.replay.provider == candidate.provider
-                && (pov_key(candidate) == self.key
+                && (is_pov_key(&self.key, candidate)
                     || video_id == Some(review.replay.video_id.as_str()))
         });
         if let Some(review) = known.filter(|r| r.has_precise_timing(pull)) {
@@ -643,7 +812,7 @@ impl ReviewUi {
         self.pull = None;
         self.playback = None;
         self.pending_focus = None;
-        self.events.clear();
+        self.events.edit().clear();
         self.requested_events.clear();
         self.loaded_events.clear();
         self.event_failures.clear();
@@ -702,12 +871,25 @@ impl ReviewUi {
         if self.recording_housekeeping || self.content.manual_report.is_some() {
             return Some(false);
         }
+        // An estimated cached review must first ask the server for already saved
+        // GPU timing. Warm precise reviews still open without the WCL worker.
+        // This runs on every tick until a review arrives, so the entry is
+        // judged where it lies and copied only once it is taken.
+        let open_first_pull = self.open_first_pull;
+        let usable = |review: &Review| {
+            !(open_first_pull
+                && review.content_required()
+                && review
+                    .pulls
+                    .first()
+                    .is_some_and(|pull| review.content_alignment(pull).is_none()))
+        };
         let entry = match self.prepared.try_lock() {
             Ok(cache) => {
                 let entry = if self.metadata_only {
-                    cache.get(stream)
+                    cache.get_if(stream, usable)
                 } else {
-                    cache.for_display(stream)
+                    cache.for_display_if(stream, usable)
                 };
                 entry.map(|entry| (entry, cache.preferences.clone()))
             }
@@ -717,18 +899,6 @@ impl ReviewUi {
         let Some((entry, preferences)) = entry else {
             return Some(false);
         };
-        // An estimated cached review must first ask the server for already saved
-        // GPU timing. Warm precise reviews still open without the WCL worker.
-        if self.open_first_pull
-            && entry.review.content_required()
-            && entry
-                .review
-                .pulls
-                .first()
-                .is_some_and(|pull| entry.review.content_alignment(pull).is_none())
-        {
-            return Some(false);
-        }
         self.recording_match_status = Some(entry.status);
         self.connected = true;
         self.connection_checked = true;
@@ -768,13 +938,12 @@ impl ReviewUi {
         } else {
             Duration::from_secs(60)
         };
-        let key = stream.map(pov_key).unwrap_or_default();
         let mut changed = false;
-        if self.key != key {
+        if !stream.map_or(self.key.is_empty(), |stream| is_pov_key(&self.key, stream)) {
             self.content = Default::default();
 
             self.cancel_read();
-            self.key = key;
+            self.key = stream.map(pov_key).unwrap_or_default();
             self.review = None;
             self.recording_match_status = None;
             self.replay_coverage = None;
@@ -783,7 +952,7 @@ impl ReviewUi {
             self.refresh_failures = 0;
             self.playback = None;
             self.pull = None;
-            self.events.clear();
+            self.events.edit().clear();
             self.requested_events.clear();
             self.loaded_events.clear();
             self.event_failures.clear();
@@ -825,13 +994,13 @@ impl ReviewUi {
                                     self.notice = None;
                                 } else {
                                     self.accept_cooldown_preferences(preferences);
-                                    if let Some(entry) = stream.and_then(|stream| {
+                                    if let Some(samples) = stream.and_then(|stream| {
                                         self.prepared
                                             .lock()
                                             .ok()
-                                            .and_then(|cache| cache.get(stream))
+                                            .and_then(|cache| cache.samples(stream))
                                     }) {
-                                        self.content.samples = entry.sampling;
+                                        self.content.samples = samples;
                                     }
                                     changed |= self.accept_review(review);
                                     changed |= self.restore_pov_position();
@@ -844,7 +1013,7 @@ impl ReviewUi {
                                 self.recording_match_status = None;
                                 self.replay_coverage = None;
                                 self.pull = None;
-                                self.events.clear();
+                                self.events.edit().clear();
                                 self.requested_events.clear();
                                 self.loaded_events.clear();
                                 self.event_failures.clear();
@@ -874,9 +1043,10 @@ impl ReviewUi {
                             Ok(Data::Events(key, kind, events, preferences)) => {
                                 self.accept_cooldown_preferences(preferences);
                                 if self.pull.as_ref().is_some_and(|p| pull_key(p) == key) {
-                                    self.events.retain(|event| event.kind != kind);
-                                    self.events.extend(events);
-                                    self.events.sort_by_key(|event| event.at_ms);
+                                    let list = self.events.edit();
+                                    list.retain(|event| event.kind != kind);
+                                    list.extend(events);
+                                    list.sort_by_key(|event| event.at_ms);
                                     if let Some(editor) = &mut self.cooldown_editor {
                                         editor.refresh_names(&self.events);
                                     }
@@ -926,7 +1096,7 @@ impl ReviewUi {
                             self.recording_match_status = None;
                             self.replay_coverage = None;
                             self.pull = None;
-                            self.events.clear();
+                            self.events.edit().clear();
                             self.requested_events.clear();
                             self.loaded_events.clear();
                             self.event_failures.clear();
@@ -1138,8 +1308,8 @@ impl ReviewUi {
                             failure.kind == *kind && Instant::now() >= failure.retry_at
                         }))
             });
-        if let Some((pull, kind)) = self.pull.clone().zip(missing).filter(|_| self.active) {
-            Some(Action::Events(pull, kind))
+        if let Some((pull, kind)) = self.pull.as_ref().zip(missing).filter(|_| self.active) {
+            Some(Action::Events(pull.clone(), kind))
         } else if let Some(action) = self.next_content_action() {
             Some(action)
         } else if self
@@ -1209,14 +1379,72 @@ impl ReviewUi {
         }
     }
 
-    fn picks(&mut self) -> &mut BossPicks {
+    /// The member's boss picks, read from disk on first use.
+    fn load_picks(&mut self) -> &mut Revised<BossPicks> {
         self.boss_picks.get_or_insert_with(|| {
-            if cfg!(test) {
+            Revised::new(if cfg!(test) {
                 BossPicks::default()
             } else {
                 BossPicks::load()
-            }
+            })
         })
+    }
+
+    /// The picks, to change them.
+    fn picks(&mut self) -> &mut BossPicks {
+        self.load_picks().edit()
+    }
+
+    /// The open pull's events as the timeline and the Events tab read them,
+    /// rebuilt only when the events, the boss picks or the encounter changed.
+    fn event_view(&mut self, encounter: u64) -> Arc<EventView> {
+        let picks = self.load_picks().revision();
+        let key = (self.events.revision(), picks, encounter);
+        if let Some(view) = self.event_view.as_ref().filter(|view| view.key == key) {
+            return view.clone();
+        }
+        let view = Arc::new(EventView::build(
+            key,
+            &self.events,
+            self.boss_picks.as_deref().unwrap_or(&BossPicks::default()),
+        ));
+        self.event_view = Some(view.clone());
+        view
+    }
+
+    /// An Events tab's rows: every row of its kind, or those matching a search.
+    fn event_rows(&mut self, view: &Arc<EventView>, search: &str) -> Arc<Vec<usize>> {
+        let (kind, group) = (self.kind, self.cooldown_filter);
+        if let Some(found) = self.event_search.as_ref().filter(|found| {
+            found.view == view.key
+                && found.kind == kind
+                && found.group == group
+                && found.search == search
+        }) {
+            return found.rows.clone();
+        }
+        let rows = Arc::new(
+            view.rows(kind, group)
+                .iter()
+                .copied()
+                .filter(|index| {
+                    let e = &self.events[*index];
+                    e.actor.to_lowercase().contains(search)
+                        || e.ability.to_lowercase().contains(search)
+                        || e.target
+                            .as_ref()
+                            .is_some_and(|s| s.to_lowercase().contains(search))
+                })
+                .collect::<Vec<_>>(),
+        );
+        self.event_search = Some(EventSearch {
+            view: view.key,
+            kind,
+            group,
+            search: search.to_owned(),
+            rows: rows.clone(),
+        });
+        rows
     }
 
     fn accept_review(&mut self, mut review: Review) -> bool {
@@ -1268,7 +1496,7 @@ impl ReviewUi {
         if broadcast_changed || unavailable {
             self.pull = None;
             self.playback = None;
-            self.events.clear();
+            self.events.edit().clear();
             self.requested_events.clear();
             self.loaded_events.clear();
             self.event_failures.clear();
@@ -1287,7 +1515,7 @@ impl ReviewUi {
                     old.start_ms != current.start_ms || old.end_ms != current.end_ms
                 })
             {
-                self.events.clear();
+                self.events.edit().clear();
                 self.requested_events.clear();
                 self.loaded_events.clear();
                 self.event_failures.clear();
@@ -1518,7 +1746,7 @@ impl ReviewUi {
         if changed {
             // Recategorization and removal are local operations. Keep still-relevant
             // rows while additional tracking loads; never blank the pull or restart media.
-            self.events.retain_mut(|event| {
+            self.events.edit().retain_mut(|event| {
                 if event.kind != EventKind::Defensives {
                     return true;
                 }
@@ -1550,15 +1778,25 @@ impl ReviewUi {
     }
 
     fn timeline_grid_height(&self) -> f32 {
+        self.grid_height(&self.cooldown_lanes())
+    }
+
+    /// Which cooldown categories have a row, by `group_slot`. Finding out
+    /// walks the spell catalogue, so one paint of the timeline asks once.
+    fn cooldown_lanes(&self) -> [bool; 5] {
+        let mut lanes = [false; 5];
+        for group in DefensiveGroup::ALL {
+            lanes[group_slot(group)] =
+                self.cooldowns.visible(group) && self.cooldowns.has_enabled_spells(group);
+        }
+        lanes
+    }
+
+    fn grid_height(&self, cooldown_lanes: &[bool; 5]) -> f32 {
         let lanes = 1
             + usize::from(self.boss_lane())
             + usize::from(self.notes_lane())
-            + DefensiveGroup::ALL
-                .into_iter()
-                .filter(|group| {
-                    self.cooldowns.visible(*group) && self.cooldowns.has_enabled_spells(*group)
-                })
-                .count();
+            + cooldown_lanes.iter().filter(|lane| **lane).count();
         20.0 + lanes as f32 * 22.0
     }
 
@@ -1613,7 +1851,7 @@ impl ReviewUi {
         self.playback = playback;
         self.pull = Some(pull);
         self.refresh_preferred_alignment();
-        self.events.clear();
+        self.events.edit().clear();
         self.requested_events.clear();
         self.loaded_events.clear();
         self.event_failures.clear();
@@ -1724,7 +1962,7 @@ impl ReviewUi {
         self.open_first_pull = false;
         self.playback = None;
         self.pull = None;
-        self.events.clear();
+        self.events.edit().clear();
         self.requested_events.clear();
         self.loaded_events.clear();
         self.event_failures.clear();
@@ -1971,6 +2209,9 @@ impl ReviewUi {
         if let Some(i) = selected.filter(|i| Some(*i) != index) {
             action.command = self.navigate_pull(pulls[i].clone());
         }
+        // Refill last paint's list rather than allocating one for each paint.
+        let mut covered = self.pov_menu.covered.take().unwrap_or_default();
+        covered.clear();
         let coverage_context = self.pov_selection_context(state).map(|(pull, at_ms)| {
             let at_ms = if action.command.is_some() {
                 at_ms
@@ -1979,16 +2220,12 @@ impl ReviewUi {
                     .as_deref()
                     .map_or(at_ms, |peer| peer.position().0)
             };
-            (pull.clone(), at_ms)
+            (pull, at_ms)
         });
-        let covered: Vec<bool> = povs
-            .iter()
-            .map(|candidate| {
-                coverage_context
-                    .as_ref()
-                    .is_some_and(|(pull, at_ms)| self.pov_covers_moment(candidate, pull, *at_ms))
-            })
-            .collect();
+        covered.extend(povs.iter().map(|candidate| {
+            coverage_context
+                .is_some_and(|(pull, at_ms)| self.pov_covers_moment(candidate, pull, at_ms))
+        }));
         let available: Vec<usize> = covered
             .iter()
             .enumerate()
@@ -2015,7 +2252,7 @@ impl ReviewUi {
                             self.comparison_context().is_some()
                                 && available.iter().any(|index| {
                                     let candidate = &povs[*index];
-                                    pov_key(candidate) != pov_key(stream)
+                                    !same_pov(candidate, stream)
                                         && (candidate.recording_id.is_some()
                                             || candidate.status == Status::Live)
                                 }),
@@ -2190,7 +2427,7 @@ impl ReviewUi {
             self.recording_match_status = None;
             self.replay_coverage = None;
             self.pull = None;
-            self.events.clear();
+            self.events.edit().clear();
             self.requested_events.clear();
             self.loaded_events.clear();
             self.event_failures.clear();
@@ -2309,13 +2546,18 @@ impl ReviewUi {
         ui: &mut egui::Ui,
         state: &PlaybackState,
     ) -> Option<PlaybackCommand> {
-        let Some(pull) = self.pull.clone() else {
+        // Only the open pull's bounds and boss are needed, not a copy of it.
+        let Some((pull_start_ms, pull_end_ms, encounter)) = self
+            .pull
+            .as_ref()
+            .map(|pull| (pull.start_ms, pull.end_ms, pull.encounter))
+        else {
             if self.playback.is_some() {
                 ui.label(RichText::new("Between raid pulls").color(MUTED));
             }
             return None;
         };
-        let duration = (pull.end_ms - pull.start_ms) as f64 / 1000.0;
+        let duration = (pull_end_ms - pull_start_ms) as f64 / 1000.0;
         let video_start = self.active_playback_range()?.0;
         if !video_start.is_finite() {
             return None;
@@ -2341,7 +2583,7 @@ impl ReviewUi {
         if display_position.is_some() {
             self.pull_clock = Some(current);
         }
-        self.picks();
+        let view = self.event_view(encounter);
         let mut command = None;
         let playing = !state.blocked && playback_intent(state, self.playback.as_ref());
         let replay = confirmed_position.is_some() && elapsed >= duration && !self.aligning;
@@ -2374,7 +2616,7 @@ impl ReviewUi {
                 .clicked()
             {
                 command = if replay {
-                    self.seek_absolute(pull.start_ms)
+                    self.seek_absolute(pull_start_ms)
                 } else {
                     Some(if playing {
                         PlaybackCommand::Pause
@@ -2422,15 +2664,16 @@ impl ReviewUi {
             if response.drag_stopped() || (response.changed() && !response.dragged()) {
                 self.scrub = None;
                 command = self.seek_absolute_with_playback(
-                    pull.start_ms + (position * 1000.0).round() as i64,
+                    pull_start_ms + (position * 1000.0).round() as i64,
                     playback_intent(state, self.playback.as_ref()),
                 );
             }
             cursor_position = position;
         });
 
+        let cooldown_lanes = self.cooldown_lanes();
         let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), self.timeline_grid_height()),
+            egui::vec2(ui.available_width(), self.grid_height(&cooldown_lanes)),
             egui::Sense::click(),
         );
         let seek_range = seek_range?;
@@ -2488,16 +2731,11 @@ impl ReviewUi {
         ];
         let mut chosen = None;
         let mut note_seek = None;
-        let notes = self
-            .notes_lane()
-            .then(|| self.current_notes().cloned())
-            .flatten();
-        if let Some(notes) = &notes {
-            note_seek = self.draw_notes_lane(ui, rect, grid, &pull, duration, notes);
+        let notes = self.notes_lane().then(|| self.current_notes()).flatten();
+        if let Some(notes) = notes {
+            note_seek = self.draw_notes_lane(ui, rect, grid, pull_start_ms, duration, notes);
         }
         let first_lane = usize::from(notes.is_some());
-        let encounter = pull.encounter;
-        let picks = self.boss_picks.clone().unwrap_or_default();
         let boss_lane = self.boss_lane();
         let painter = ui.painter();
         for (lane, (label, group, color)) in lanes
@@ -2506,9 +2744,7 @@ impl ReviewUi {
                 if *label == "Boss" {
                     return boss_lane;
                 }
-                group.is_none_or(|group| {
-                    self.cooldowns.visible(group) && self.cooldowns.has_enabled_spells(group)
-                })
+                group.is_none_or(|group| cooldown_lanes[group_slot(group)])
             })
             .enumerate()
         {
@@ -2530,18 +2766,13 @@ impl ReviewUi {
                 3.0,
                 Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 10),
             );
-            let events: Vec<_> = self
-                .events
-                .iter()
-                .filter(|event| {
-                    if boss {
-                        picks.shown(encounter, event)
-                    } else {
-                        event.group == *group
-                            && (group.is_some() || event.kind == EventKind::Deaths)
-                    }
-                })
-                .collect();
+            let lane_events: &[usize] = if boss {
+                &view.boss_lane
+            } else if let Some(group) = group {
+                &view.group_lanes[group_slot(*group)]
+            } else {
+                &view.deaths_lane
+            };
             let lane_kind = if boss {
                 EventKind::Boss
             } else if group.is_none() {
@@ -2549,12 +2780,8 @@ impl ReviewUi {
             } else {
                 EventKind::Defensives
             };
-            if events.is_empty() && self.loaded_events.contains(&lane_kind) {
-                let logged = boss
-                    && self
-                        .events
-                        .iter()
-                        .any(|event| event.kind == EventKind::Boss && event.phase.is_none());
+            if lane_events.is_empty() && self.loaded_events.contains(&lane_kind) {
+                let logged = boss && view.boss_logged;
                 painter.text(
                     egui::pos2(grid.left() + 7.0, y),
                     egui::Align2::LEFT_CENTER,
@@ -2568,28 +2795,33 @@ impl ReviewUi {
                 );
             }
             // Nearby markers share a readable count and a larger hit target.
-            let mut clusters: Vec<(f32, Vec<&RaidEvent>)> = Vec::new();
-            for event in events {
+            // A cluster is a run of neighbours in the lane, so it is kept as
+            // the run's bounds rather than as a list of its own.
+            let mut clusters: Vec<(f32, std::ops::Range<usize>)> = Vec::new();
+            for (position, index) in lane_events.iter().enumerate() {
+                let event = &self.events[*index];
                 let x = grid.left()
-                    + ((event.at_ms - pull.start_ms) as f64 / 1000.0 / duration) as f32
+                    + ((event.at_ms - pull_start_ms) as f64 / 1000.0 / duration) as f32
                         * grid.width();
-                if let Some((last_x, cluster)) =
+                if let Some((_, cluster)) =
                     clusters.last_mut().filter(|(last_x, _)| x - *last_x < 17.0)
                 {
-                    let _ = last_x;
-                    cluster.push(event);
+                    cluster.end = position + 1;
                 } else {
-                    clusters.push((x, vec![event]));
+                    clusters.push((x, position..position + 1));
                 }
             }
-            for (n, (x, events)) in clusters.iter().enumerate() {
+            for (n, (x, cluster)) in clusters.iter().enumerate() {
+                let events = &lane_events[cluster.clone()];
+                let first = &self.events[events[0]];
                 let center = egui::pos2(*x, y);
                 let marker = ui.interact(
                     egui::Rect::from_center_size(center, egui::vec2(20.0, 24.0)),
-                    ui.id().with(("event", lane, n, events[0].ability_id)),
+                    ui.id().with(("event", lane, n, first.ability_id)),
                     egui::Sense::click(),
                 );
-                let selected = events.iter().any(|e| {
+                let selected = events.iter().any(|index| {
+                    let e = &self.events[*index];
                     self.selected_event
                         .as_ref()
                         .is_some_and(|(at, actor)| *at == e.at_ms && actor == &e.actor)
@@ -2623,20 +2855,20 @@ impl ReviewUi {
                         true,
                         format!(
                             "{} at {}. {} events. Watch this moment",
-                            event_description(events[0]),
-                            clock((events[0].at_ms - pull.start_ms) as f64 / 1000.0),
+                            event_description(first),
+                            clock((first.at_ms - pull_start_ms) as f64 / 1000.0),
                             events.len()
                         ),
                     )
                 });
                 if marker.clicked() {
-                    chosen = Some((*events[0]).clone());
+                    chosen = Some(first.clone());
                 }
                 marker.on_hover_ui(|ui| {
-                    for event in events.iter().take(12) {
+                    for event in events.iter().take(12).map(|index| &self.events[*index]) {
                         ui.label(format!(
                             "{}  {}",
-                            clock((event.at_ms - pull.start_ms) as f64 / 1000.0),
+                            clock((event.at_ms - pull_start_ms) as f64 / 1000.0),
                             event_description(event)
                         ));
                     }
@@ -2649,9 +2881,9 @@ impl ReviewUi {
         }
         // Phase changes from the log run across every row, named as Warcraft Logs names them.
         if boss_lane {
-            for event in self.events.iter().filter(|event| event.phase.is_some()) {
+            for event in view.phases.iter().map(|index| &self.events[*index]) {
                 let x = grid.left()
-                    + ((event.at_ms - pull.start_ms) as f64 / 1000.0 / duration) as f32
+                    + ((event.at_ms - pull_start_ms) as f64 / 1000.0 / duration) as f32
                         * grid.width();
                 painter.line_segment(
                     [egui::pos2(x, grid.top()), egui::pos2(x, grid.bottom())],
@@ -2693,7 +2925,7 @@ impl ReviewUi {
                 .filter(|p| grid.contains(*p))
             {
                 command = self.seek_absolute(
-                    pull.start_ms
+                    pull_start_ms
                         + (((pos.x - grid.left()) / grid.width()).clamp(0.0, 1.0) as f64
                             * duration
                             * 1000.0) as i64,
@@ -2705,8 +2937,8 @@ impl ReviewUi {
 
     /// The Notes tab: everyone reads the boss's notes; officers add and remove them.
     fn draw_notes_panel(&mut self, ui: &mut egui::Ui) -> Option<PlaybackCommand> {
-        let pull = self.pull.clone()?;
-        let Some(notes) = self.current_notes().cloned() else {
+        let pull_start_ms = self.pull.as_ref()?.start_ms;
+        if self.current_notes().is_none() {
             match &self.notes_error {
                 Some(error) => {
                     ui.label(RichText::new(error).small().color(MUTED));
@@ -2716,7 +2948,11 @@ impl ReviewUi {
                 }
             }
             return None;
-        };
+        }
+        // Lend the notes to this panel instead of copying them for each paint.
+        // Nothing below reads `self.notes`; an edit replaces it, and otherwise
+        // the same notes go back before anything else can look.
+        let notes = self.notes.take()?;
         let saving =
             self.notes_save.is_some() || matches!(self.work_action, Some(Action::SaveNotes(_)));
         if notes.can_edit {
@@ -2792,7 +3028,7 @@ impl ReviewUi {
                             .on_hover_text("Click to watch this moment")
                             .clicked()
                         {
-                            seek = Some(pull.start_ms + note.at_ms);
+                            seek = Some(pull_start_ms + note.at_ms);
                         }
                     });
                 }
@@ -2803,6 +3039,9 @@ impl ReviewUi {
             self.notes_save = Some(next);
             self.notes_error = None;
         }
+        if self.notes.is_none() {
+            self.notes = Some(notes);
+        }
         seek.and_then(|at_ms| self.seek_absolute(at_ms))
     }
 
@@ -2812,7 +3051,7 @@ impl ReviewUi {
         ui: &egui::Ui,
         rect: egui::Rect,
         grid: egui::Rect,
-        pull: &Pull,
+        pull_start_ms: i64,
         duration: f64,
         notes: &BossNotes,
     ) -> Option<i64> {
@@ -2878,19 +3117,21 @@ impl ReviewUi {
                 NOTE,
                 egui::Stroke::NONE,
             ));
-            let text = cluster
-                .iter()
-                .map(|note| format!("{}  {}", clock(note.at_ms as f64 / 1000.0), note.text))
-                .collect::<Vec<_>>()
-                .join("\n");
-            marker.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text.clone())
-            });
+            // Written out only for a screen reader or an open tooltip.
+            let text = || {
+                cluster
+                    .iter()
+                    .map(|note| format!("{}  {}", clock(note.at_ms as f64 / 1000.0), note.text))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            marker
+                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text()));
             if marker.clicked() {
-                seek = Some(pull.start_ms + cluster[0].at_ms);
+                seek = Some(pull_start_ms + cluster[0].at_ms);
             }
             marker.on_hover_ui(|ui| {
-                ui.label(&text);
+                ui.label(text());
                 ui.small("Click to watch this moment");
             });
         }
@@ -2938,7 +3179,7 @@ impl ReviewUi {
         if range.precise
             || range.broadcast_id != review.replay.broadcast_id
             || range.video_id != review.replay.video_id
-            || pull_key(&range.pull) != pull_key(pull)
+            || !same_pull(&range.pull, pull)
             || range.pull.start_ms != pull.start_ms
             || range.pull.end_ms != pull.end_ms
             || review.content_alignment(pull).is_none()
@@ -2964,7 +3205,7 @@ impl ReviewUi {
         if let Some(range) = self.playback_range.as_ref().filter(|range| {
             range.broadcast_id == review.replay.broadcast_id
                 && range.video_id == review.replay.video_id
-                && pull_key(&range.pull) == pull_key(pull)
+                && same_pull(&range.pull, pull)
                 && range.pull.start_ms == pull.start_ms
                 && range.pull.end_ms == pull.end_ms
         }) {
@@ -3054,7 +3295,7 @@ impl ReviewUi {
                 && self
                     .pull
                     .as_ref()
-                    .is_some_and(|current| pull_key(current) == pull_key(pull))
+                    .is_some_and(|current| same_pull(current, pull))
             {
                 self.active_playback_range()
                     .map_or_else(|| pull_video_start(review, pull), |range| range.0)
@@ -3089,7 +3330,7 @@ impl ReviewUi {
                     .flatten()
             })
             .cloned();
-        let changed = self.pull.as_ref().map(pull_key) != selected.as_ref().map(pull_key);
+        let changed = !same_pull_choice(self.pull.as_ref(), selected.as_ref());
         if changed || provider_seek {
             self.playback_range = None;
         }
@@ -3098,7 +3339,7 @@ impl ReviewUi {
 
             self.pull = selected;
             self.refresh_preferred_alignment();
-            self.events.clear();
+            self.events.edit().clear();
             self.requested_events.clear();
             self.loaded_events.clear();
             self.event_failures.clear();
@@ -3340,22 +3581,20 @@ impl ReviewUi {
             );
             return None;
         }
-        self.picks();
-        let picks = self.boss_picks.clone().unwrap_or_default();
         let encounter = self.pull.as_ref().map_or(0, |pull| pull.encounter);
+        // The picks as this paint found them: a pick changed below shows from
+        // the next paint on.
+        let view = self.event_view(encounter);
+        let hide_row = self.load_picks().hide_row;
         ui.horizontal_wrapped(|ui| {
             for kind in [EventKind::Deaths, EventKind::Defensives, EventKind::Boss] {
-                let count = self
-                    .events
-                    .iter()
-                    .filter(|event| match kind {
-                        EventKind::Boss => picks.shown(encounter, event),
-                        EventKind::Deaths => event.kind == kind,
-                        EventKind::Defensives => {
-                            event.kind == kind && event.group == Some(self.cooldown_filter)
-                        }
-                    })
-                    .count();
+                let count = match kind {
+                    EventKind::Boss => view.boss_lane.len(),
+                    EventKind::Deaths => view.deaths.len(),
+                    EventKind::Defensives => {
+                        view.defensives[group_slot(self.cooldown_filter)].len()
+                    }
+                };
                 if ui
                     .selectable_label(
                         !self.notes_tab && self.kind == kind,
@@ -3407,9 +3646,9 @@ impl ReviewUi {
                 }
             });
         } else if self.kind == EventKind::Boss {
-            let logged = boss_timeline::logged_abilities(&self.events);
+            let logged = &view.logged;
             ui.horizontal(|ui| {
-                let mut shown = !picks.hide_row;
+                let mut shown = !hide_row;
                 if ui.checkbox(&mut shown, "Show in timeline").changed() {
                     self.picks().hide_row = !shown;
                     let _ = self.picks().save();
@@ -3434,8 +3673,8 @@ impl ReviewUi {
                     .id_salt(("boss-abilities", encounter))
                     .max_height(220.0)
                     .show(ui, |ui| {
-                        for entry in &logged {
-                            let mut on = picks.shown(encounter, &entry.sample);
+                        for (entry, shown) in logged {
+                            let mut on = *shown;
                             let label = format!(
                                 "{} · {} ({})",
                                 entry.sample.ability, entry.sample.actor, entry.count
@@ -3538,25 +3777,16 @@ impl ReviewUi {
         } else {
             usize::MAX
         };
-        let events: Vec<_> = self
-            .events
-            .iter()
-            .filter(|e| {
-                e.kind == self.kind
-                    && match e.kind {
-                        EventKind::Deaths => true,
-                        EventKind::Defensives => e.group == Some(self.cooldown_filter),
-                        EventKind::Boss => e.phase.is_some() || picks.shown(encounter, e),
-                    }
-                    && (search.is_empty()
-                        || e.actor.to_lowercase().contains(&search)
-                        || e.ability.to_lowercase().contains(&search)
-                        || e.target
-                            .as_ref()
-                            .is_some_and(|s| s.to_lowercase().contains(&search)))
-            })
-            .take(limit)
-            .collect();
+        // Positions of this tab's rows in the events. A search is matched
+        // once for each text, not once per paint.
+        let searched;
+        let rows: &[usize] = if search.is_empty() {
+            view.rows(self.kind, self.cooldown_filter)
+        } else {
+            searched = self.event_rows(&view, &search);
+            &searched
+        };
+        let events = &rows[..rows.len().min(limit)];
         if events.is_empty() && self.loaded_events.contains(&self.kind) {
             ui.small("No matching events in this pull.");
         }
@@ -3569,7 +3799,8 @@ impl ReviewUi {
         ));
         const ROW_HEIGHT: f32 = 43.0;
         if self.scroll_to_event {
-            if let Some(index) = events.iter().position(|event| {
+            if let Some(index) = events.iter().position(|index| {
+                let event = &self.events[*index];
                 self.selected_event
                     .as_ref()
                     .is_some_and(|(at, actor)| *at == event.at_ms && actor == &event.actor)
@@ -3586,7 +3817,7 @@ impl ReviewUi {
             events.len(),
             |ui, range| {
                 for i in range {
-                    let event = events[i];
+                    let event = &self.events[events[i]];
                     let offset = self
                         .pull
                         .as_ref()
@@ -3661,14 +3892,18 @@ impl ReviewUi {
                         )
                     });
                     if response.clicked() {
-                        chosen = Some((*event).clone());
+                        chosen = Some(event.clone());
                     }
-                    response.on_hover_text(format!(
-                        "{} · {}
+                    // `on_hover_text`, formatting only when the tooltip shows.
+                    response.on_hover_ui(|ui| {
+                        ui.set_max_width(ui.spacing().tooltip_width);
+                        ui.add(egui::Label::new(format!(
+                            "{} · {}
 Click to watch this moment",
-                        clock(offset),
-                        event_description(event)
-                    ));
+                            clock(offset),
+                            event_description(event)
+                        )));
+                    });
                 }
             },
         );
@@ -3705,14 +3940,67 @@ struct PovMenuState {
     covered: Option<Vec<bool>>,
 }
 
-fn pov_key(stream: &Stream) -> String {
-    format!(
+/// Whether `write` produces exactly `text`, without building what it writes.
+/// Identity keys are compared on every tick and for every row of a menu; this
+/// is `text == format!(..)` with nothing allocated.
+pub(crate) fn writes_exactly(
+    text: &str,
+    write: impl FnOnce(&mut dyn std::fmt::Write) -> std::fmt::Result,
+) -> bool {
+    struct Rest<'a>(&'a str);
+    impl std::fmt::Write for Rest<'_> {
+        fn write_str(&mut self, part: &str) -> std::fmt::Result {
+            self.0 = self.0.strip_prefix(part).ok_or(std::fmt::Error)?;
+            Ok(())
+        }
+    }
+    let mut rest = Rest(text);
+    write(&mut rest).is_ok() && rest.0.is_empty()
+}
+
+fn write_pov_key(out: &mut dyn std::fmt::Write, stream: &Stream) -> std::fmt::Result {
+    write!(
+        out,
         "{}:{}:{}:{}",
         stream.user_id,
         stream.provider.key(),
         stream.channel_id,
         stream.recording_id.as_deref().unwrap_or("")
     )
+}
+
+fn pov_key(stream: &Stream) -> String {
+    let mut key = String::new();
+    // Writing to a `String` cannot fail.
+    let _ = write_pov_key(&mut key, stream);
+    key
+}
+
+/// `key == pov_key(stream)` without building the stream's key.
+fn is_pov_key(key: &str, stream: &Stream) -> bool {
+    writes_exactly(key, |out| write_pov_key(out, stream))
+}
+
+/// `pov_key(a) == pov_key(b)`, building a key only if a part holds a colon.
+fn same_pov(a: &Stream, b: &Stream) -> bool {
+    fn parts(stream: &Stream) -> [&str; 4] {
+        [
+            stream.user_id.as_str(),
+            stream.provider.key(),
+            stream.channel_id.as_str(),
+            stream.recording_id.as_deref().unwrap_or(""),
+        ]
+    }
+    let (left, right) = (parts(a), parts(b));
+    if left == right {
+        return true;
+    }
+    // With no colon inside a part, a key splits back into its four parts in
+    // one way only, so different parts make different keys.
+    if left.iter().chain(&right).all(|part| !part.contains(':')) {
+        return false;
+    }
+    is_pov_key(&pov_key(a), b)
 }
 
 /// Match the protected replay mapper's pull-start rule, then check the actual
@@ -3732,7 +4020,7 @@ pub(crate) fn recording_covers_moment(range: (i64, i64), pull_start_ms: i64, at_
 }
 
 fn pov_unavailable(stream: &Stream, current: &Stream) -> Option<&'static str> {
-    if pov_key(stream) == pov_key(current) {
+    if same_pov(stream, current) {
         return None;
     }
     if stream.recording_id.is_some() {
@@ -3783,7 +4071,14 @@ fn draw_pov_selector(
     let was_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
     if !was_open {
         menu.search.clear();
-        menu.cursor = Some(pov_key(current));
+        // The menu is closed on nearly every paint: keep the cursor it has.
+        if !menu
+            .cursor
+            .as_deref()
+            .is_some_and(|cursor| is_pov_key(cursor, current))
+        {
+            menu.cursor = Some(pov_key(current));
+        }
     }
     if povs.is_empty() && was_open {
         egui::Popup::close_id(ui.ctx(), popup_id);
@@ -3876,7 +4171,7 @@ fn draw_pov_selector(
                 || !rows.iter().any(|(_, pov)| {
                     menu.cursor
                         .as_ref()
-                        .is_some_and(|cursor| cursor == &pov_key(pov))
+                        .is_some_and(|cursor| is_pov_key(cursor, pov))
                 })
             {
                 menu.cursor = available.first().map(|index| pov_key(rows[*index].1));
@@ -3885,7 +4180,7 @@ fn draw_pov_selector(
                 let previous = available.iter().position(|index| {
                     menu.cursor
                         .as_ref()
-                        .is_some_and(|cursor| cursor == &pov_key(rows[*index].1))
+                        .is_some_and(|cursor| is_pov_key(cursor, rows[*index].1))
                 });
                 let next = if let Some(last) = boundary {
                     if last {
@@ -3936,7 +4231,7 @@ fn draw_pov_selector(
                     .position(|(_, pov)| {
                         menu.cursor
                             .as_ref()
-                            .is_some_and(|cursor| cursor == &pov_key(pov))
+                            .is_some_and(|cursor| is_pov_key(cursor, pov))
                     })
                     .unwrap_or(0);
                 scroll = scroll.vertical_scroll_offset(
@@ -3946,7 +4241,7 @@ fn draw_pov_selector(
             scroll.show_rows(ui, row_height, rows.len(), |ui, range| {
                 for index in range {
                     let (source_index, pov) = rows[index];
-                    let watching = pov_key(pov) == pov_key(current);
+                    let watching = same_pov(pov, current);
                     let unavailable = pov_unavailable(pov, current);
                     let enabled = unavailable.is_none();
                     let row = ui
@@ -3958,7 +4253,7 @@ fn draw_pov_selector(
                             let highlighted = menu
                                 .cursor
                                 .as_ref()
-                                .is_some_and(|cursor| cursor == &pov_key(pov));
+                                .is_some_and(|cursor| is_pov_key(cursor, pov));
                             if watching || response.hovered() || response.has_focus() || highlighted
                             {
                                 ui.painter().rect_filled(
@@ -4055,7 +4350,7 @@ fn draw_pov_selector(
                             && menu
                                 .cursor
                                 .as_ref()
-                                .is_some_and(|cursor| cursor == &pov_key(pov)))
+                                .is_some_and(|cursor| is_pov_key(cursor, pov)))
                     {
                         if !watching {
                             chosen = Some(source_index);
@@ -4066,16 +4361,21 @@ fn draw_pov_selector(
                     if let Some(reason) = unavailable {
                         row.on_disabled_hover_text(reason);
                     } else {
-                        row.on_hover_text(recording_label(&menu.labels, pov).map_or_else(
-                            || pov_display_label(&menu.labels, pov),
-                            |recording| {
-                                format!(
-                                    "{}\n{}",
-                                    pov_display_label(&menu.labels, pov),
-                                    recording.title
-                                )
-                            },
-                        ));
+                        row.on_hover_ui(|ui| {
+                            ui.set_max_width(ui.spacing().tooltip_width);
+                            ui.add(egui::Label::new(
+                                recording_label(&menu.labels, pov).map_or_else(
+                                    || pov_display_label(&menu.labels, pov),
+                                    |recording| {
+                                        format!(
+                                            "{}\n{}",
+                                            pov_display_label(&menu.labels, pov),
+                                            recording.title
+                                        )
+                                    },
+                                ),
+                            ));
+                        });
                     }
                 }
             });
@@ -4207,10 +4507,13 @@ fn draw_pull_selector_sized(
         let pull = &pulls[index];
         review_outcome(pull)
     });
-    let label = outcome.as_ref().map_or_else(
-        || primary_label.clone(),
-        |outcome| format!("{primary_label} · {outcome}"),
-    );
+    // Written out only for a screen reader or an open tooltip.
+    let label = || {
+        outcome.as_ref().map_or_else(
+            || primary_label.clone(),
+            |outcome| format!("{primary_label} · {outcome}"),
+        )
+    };
     let button = ui
         .add_enabled_ui(!pulls.is_empty(), |ui| {
             ui.add_sized(
@@ -4225,10 +4528,14 @@ fn draw_pull_selector_sized(
             )
         })
         .inner
-        .on_hover_text(&label);
+        // `on_hover_text`, with its label built only when the tooltip shows.
+        .on_hover_ui(|ui| {
+            ui.set_max_width(ui.spacing().tooltip_width);
+            ui.add(egui::Label::new(label()));
+        });
     dropdown_indicator(ui, &button);
     button.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, !pulls.is_empty(), &label)
+        egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, !pulls.is_empty(), label())
     });
     let bounds = ui.ctx().content_rect();
     let menu_width = 400.0_f32.min(bounds.width() - 24.0).max(160.0);
@@ -4268,7 +4575,6 @@ fn draw_pull_selector_sized(
                     review_outcome(pull),
                     clock((pull.end_ms - pull.start_ms) as f64 / 1000.0)
                 );
-                let label = format!("{name} · {details}");
                 let row = ui.add_sized(
                     egui::vec2(ui.available_width(), ROW_HEIGHT),
                     egui::Button::new(&name)
@@ -4284,7 +4590,10 @@ fn draw_pull_selector_sized(
                 if row.clicked() {
                     chosen = Some(index);
                 }
-                row.on_hover_text(label);
+                row.on_hover_ui(|ui| {
+                    ui.set_max_width(ui.spacing().tooltip_width);
+                    ui.add(egui::Label::new(format!("{name} · {details}")));
+                });
             }
         });
         if chosen.is_some() {
@@ -4297,6 +4606,19 @@ fn draw_pull_selector_sized(
 
 fn pull_key(pull: &Pull) -> String {
     format!("{}:{}", pull.report, pull.id)
+}
+/// `pull_key(a) == pull_key(b)` without building either key: a fight ID has
+/// no colon, so two keys are equal exactly when both of their parts are.
+fn same_pull(a: &Pull, b: &Pull) -> bool {
+    a.id == b.id && a.report == b.report
+}
+/// `a.map(pull_key) == b.map(pull_key)`, likewise without building a key.
+fn same_pull_choice(a: Option<&Pull>, b: Option<&Pull>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => same_pull(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 fn clock(seconds: f64) -> String {
     let s = seconds.max(0.0) as u64;
@@ -4388,12 +4710,13 @@ impl ReviewUi {
                 .strong()
                 .color(MUTED),
         );
-        let pulls = self
+        // The list is painted many times a second: read the pulls where they
+        // are, and copy only the one that is clicked.
+        let Some(review) = self
             .review
             .as_ref()
-            .map(|r| r.pulls.clone())
-            .unwrap_or_default();
-        if pulls.is_empty() {
+            .filter(|review| !review.pulls.is_empty())
+        else {
             ui.add(
                 egui::Label::new(
                     RichText::new("Select a POV to load its pulls.")
@@ -4403,19 +4726,12 @@ impl ReviewUi {
                 .wrap(),
             );
             return None;
-        }
+        };
+        let pulls = review.pulls.as_slice();
         // Verified positions come from the server's measurement of this
         // recording; the rest are the log time against the recording's start.
-        let precise = |pull: &Pull| {
-            self.review
-                .as_ref()
-                .is_some_and(|review| review.has_precise_timing(pull))
-        };
-        if self
-            .review
-            .as_ref()
-            .is_some_and(|review| review.pov == crate::warcraftlogs::PovMatch::Unconfirmed)
-        {
+        let precise = |pull: &Pull| review.has_precise_timing(pull);
+        if review.pov == crate::warcraftlogs::PovMatch::Unconfirmed {
             ui.add_space(4.0);
             ui.add(egui::Label::new(RichText::new(POV_WARNING).small().color(WARNING)).wrap());
         }
@@ -4435,16 +4751,21 @@ impl ReviewUi {
         } else {
             self.pull_filter = 0;
         }
-        let query = self.pull_search.to_lowercase();
-        let current = self.pull.as_ref().map(|p| (p.report.clone(), p.id));
-        let follow = current != self.scroll_pull;
-        self.scroll_pull = current;
+        let query = crate::stream_widgets::PullSearch::new(&self.pull_search.to_lowercase());
+        let follow = match (&self.pull, &self.scroll_pull) {
+            (Some(pull), Some((report, id))) => pull.report != *report || pull.id != *id,
+            (None, None) => false,
+            _ => true,
+        };
+        if follow {
+            self.scroll_pull = self.pull.as_ref().map(|p| (p.report.clone(), p.id));
+        }
         // Number the complete recording before grouping or filtering, exactly
         // like the workspace/fullscreen selector. Logger fight IDs are keys.
         let numbers: std::collections::HashMap<_, _> = pulls
             .iter()
             .enumerate()
-            .map(|(index, pull)| ((pull.report.clone(), pull.id), index + 1))
+            .map(|(index, pull)| ((pull.report.as_str(), pull.id), index + 1))
             .collect();
         let groups = crate::stream_widgets::encounter_groups(pulls);
         let mut selected = None;
@@ -4466,27 +4787,25 @@ impl ReviewUi {
                             .reduce(f64::min);
                         let filtered: Vec<_> = group
                             .iter()
+                            .copied()
                             .filter(|p| {
-                                crate::stream_widgets::pull_matches_search(
-                                    p,
-                                    numbers[&(p.report.clone(), p.id)],
-                                    &query,
-                                ) && match if p.difficulty == 10 {
-                                    0
-                                } else {
-                                    self.pull_filter
-                                } {
-                                    1 => {
-                                        best.is_some()
-                                            && if p.kill {
-                                                best == Some(0.0)
-                                            } else {
-                                                p.remaining == best
-                                            }
+                                query.matches(p, numbers[&(p.report.as_str(), p.id)])
+                                    && match if p.difficulty == 10 {
+                                        0
+                                    } else {
+                                        self.pull_filter
+                                    } {
+                                        1 => {
+                                            best.is_some()
+                                                && if p.kill {
+                                                    best == Some(0.0)
+                                                } else {
+                                                    p.remaining == best
+                                                }
+                                        }
+                                        2 => p.kill,
+                                        _ => true,
                                     }
-                                    2 => p.kill,
-                                    _ => true,
-                                }
                             })
                             .collect();
                         if filtered.is_empty() {
@@ -4520,7 +4839,7 @@ impl ReviewUi {
                                 ui.set_width((ui.available_width()).max(120.0));
                                 if crate::stream_widgets::encounter_header(
                                     ui,
-                                    &group[0],
+                                    group[0],
                                     group.len(),
                                     best,
                                     killed,
@@ -4545,7 +4864,7 @@ impl ReviewUi {
                                         let mut response = crate::stream_widgets::pull(
                                             ui,
                                             pull,
-                                            numbers[&(pull.report.clone(), pull.id)],
+                                            numbers[&(pull.report.as_str(), pull.id)],
                                             active,
                                             is_best,
                                             timing,
@@ -4658,6 +4977,73 @@ mod tests {
                 vec![3, 1, 2]
             );
         }
+    }
+
+    #[test]
+    fn a_long_pull_list_paints_only_visible_cards_and_still_follows_the_selection() {
+        let (mut review, template, _) = fixture();
+        review.pulls = (0..120)
+            .map(|index| {
+                let mut pull = template.clone();
+                pull.id = index + 1;
+                pull.start_ms += index as i64 * 300_000;
+                pull.end_ms += index as i64 * 300_000;
+                pull
+            })
+            .collect();
+        let numbers = |review_ui: &mut ReviewUi, ctx: &egui::Context| {
+            let mut output = None;
+            // Long enough for the animated scroll to a new selection to end.
+            for _ in 0..90 {
+                output = Some(ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(340.0, 600.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        review_ui.draw_pulls(ui, false);
+                    },
+                ));
+            }
+            output
+                .unwrap()
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => text
+                        .galley
+                        .text()
+                        .strip_prefix('#')
+                        .filter(|label| label.contains("   "))
+                        .and_then(|s| s.split_whitespace().next())
+                        .and_then(|s| s.parse::<usize>().ok()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut review_ui = ReviewUi::default();
+        review_ui.review = Some(review.clone());
+        let ctx = egui::Context::default();
+        // Nothing selected: the top of the list, in order, and not all of it.
+        let top = numbers(&mut review_ui, &ctx);
+        assert_eq!(top[..5], [1, 2, 3, 4, 5]);
+        assert!(top.len() < 20, "{top:?}");
+        assert!(top.windows(2).all(|pair| pair[1] == pair[0] + 1));
+        // Selecting a late pull scrolls to it across the unpainted cards.
+        review_ui.pull = Some(review.pulls[99].clone());
+        let followed = numbers(&mut review_ui, &ctx);
+        assert!(followed.contains(&100), "{followed:?}");
+        assert!(
+            !followed.contains(&1) && followed.len() < 20,
+            "{followed:?}"
+        );
+        assert!(followed.windows(2).all(|pair| pair[1] == pair[0] + 1));
+        // A search still sees every pull, on or off screen.
+        review_ui.pull_search = "#117".into();
+        assert_eq!(numbers(&mut review_ui, &ctx), [117]);
     }
 
     #[test]
@@ -5786,7 +6172,7 @@ mod tests {
         assert_eq!(ui.pull.as_ref().unwrap().remaining, Some(65.0));
         assert_eq!(ui.playback().unwrap().seconds, seconds);
         assert!(!ui.playback().unwrap().autoplay);
-        ui.events.push(RaidEvent {
+        ui.events.edit().push(RaidEvent {
             actor_id: 1,
             observed_buff: false,
             target_actor_id: None,
@@ -5863,6 +6249,368 @@ mod tests {
         let mut peer = ui.metadata_peer();
         peer.key = pov_key(&stream);
         assert_eq!(fail(&mut peer, throttled), Duration::from_secs(60));
+    }
+
+    /// Events of every kind, category and caster the timeline tells apart.
+    fn varied_events() -> Vec<RaidEvent> {
+        let groups = [
+            None,
+            Some(DefensiveGroup::Personal),
+            Some(DefensiveGroup::External),
+            Some(DefensiveGroup::Healing),
+            Some(DefensiveGroup::DamageReduction),
+            Some(DefensiveGroup::Utility),
+        ];
+        let mut events = Vec::new();
+        for index in 0..240_u64 {
+            let kind =
+                [EventKind::Deaths, EventKind::Defensives, EventKind::Boss][index as usize % 3];
+            let phase = (kind == EventKind::Boss && index % 5 == 0).then_some(
+                crate::warcraftlogs::PhaseMark {
+                    id: index,
+                    intermission: index % 2 == 0,
+                },
+            );
+            events.push(RaidEvent {
+                at_ms: 1_000 + index as i64 * 750,
+                actor_id: index % 7,
+                observed_buff: index % 4 == 0,
+                actor: format!("Player {}", index % 7),
+                class: if index % 2 == 0 { "Boss" } else { "Mage" }.into(),
+                ability: format!("Ability {}", index % 11),
+                ability_id: 100 + index % 11,
+                target: (index % 3 == 1).then(|| format!("Target {}", index % 5)),
+                target_actor_id: None,
+                kind,
+                // Any kind can carry any category, or none.
+                group: groups[(index / 3) as usize % groups.len()],
+                phase,
+            });
+        }
+        events
+    }
+
+    /// The lists as each paint used to work them out, straight from the events.
+    fn assert_view_matches_scans(ui: &mut ReviewUi, encounter: u64) {
+        let view = ui.event_view(encounter);
+        let picks = ui.boss_picks.as_deref().cloned().unwrap_or_default();
+        fn positions(events: &[RaidEvent], keep: &dyn Fn(&RaidEvent) -> bool) -> Vec<usize> {
+            events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| keep(event))
+                .map(|(index, _)| index)
+                .collect()
+        }
+        assert_eq!(
+            view.boss_lane,
+            positions(&ui.events, &|e| picks.shown(encounter, e))
+        );
+        assert_eq!(
+            view.deaths,
+            positions(&ui.events, &|e| e.kind == EventKind::Deaths)
+        );
+        assert_eq!(
+            view.deaths_lane,
+            positions(&ui.events, &|e| e.group.is_none()
+                && e.kind == EventKind::Deaths)
+        );
+        assert_eq!(view.phases, positions(&ui.events, &|e| e.phase.is_some()));
+        assert_eq!(
+            view.boss_rows,
+            positions(&ui.events, &|e| e.kind == EventKind::Boss
+                && (e.phase.is_some() || picks.shown(encounter, e)))
+        );
+        for group in DefensiveGroup::ALL {
+            assert_eq!(
+                view.group_lanes[group_slot(group)],
+                positions(&ui.events, &|e| e.group == Some(group))
+            );
+            assert_eq!(
+                view.defensives[group_slot(group)],
+                positions(&ui.events, &|e| e.kind == EventKind::Defensives
+                    && e.group == Some(group))
+            );
+        }
+        assert_eq!(
+            view.boss_logged,
+            ui.events
+                .iter()
+                .any(|e| e.kind == EventKind::Boss && e.phase.is_none())
+        );
+        let logged = boss_timeline::logged_abilities(&ui.events);
+        assert_eq!(view.logged.len(), logged.len());
+        for ((entry, shown), expected) in view.logged.iter().zip(&logged) {
+            assert_eq!(entry.count, expected.count);
+            assert_eq!(entry.sample.ability, expected.sample.ability);
+            assert_eq!(entry.sample.actor, expected.sample.actor);
+            assert_eq!(entry.sample.class, expected.sample.class);
+            assert_eq!(*shown, picks.shown(encounter, &expected.sample));
+        }
+        // Every tab, category and search gives the rows a scan gives.
+        let (kind, filter) = (ui.kind, ui.cooldown_filter);
+        for tab in [EventKind::Deaths, EventKind::Defensives, EventKind::Boss] {
+            for group in DefensiveGroup::ALL {
+                ui.kind = tab;
+                ui.cooldown_filter = group;
+                for search in ["", "player 3", "ability 1", "target 2", "boss", "nothing"] {
+                    let expected = positions(&ui.events, &|e| {
+                        e.kind == tab
+                            && match e.kind {
+                                EventKind::Deaths => true,
+                                EventKind::Defensives => e.group == Some(group),
+                                EventKind::Boss => e.phase.is_some() || picks.shown(encounter, e),
+                            }
+                            && (search.is_empty()
+                                || e.actor.to_lowercase().contains(search)
+                                || e.ability.to_lowercase().contains(search)
+                                || e.target
+                                    .as_ref()
+                                    .is_some_and(|s| s.to_lowercase().contains(search)))
+                    });
+                    if search.is_empty() {
+                        assert_eq!(view.rows(tab, group), expected);
+                    } else {
+                        let rows = ui.event_rows(&view, search);
+                        assert_eq!(*rows, expected, "{tab:?} {group:?} {search}");
+                        // Asked again, the same rows come back without a scan.
+                        assert!(Arc::ptr_eq(&rows, &ui.event_rows(&view, search)));
+                    }
+                }
+            }
+        }
+        ui.kind = kind;
+        ui.cooldown_filter = filter;
+        assert!(Arc::ptr_eq(&view, &ui.event_view(encounter)));
+    }
+
+    #[test]
+    fn kept_event_lists_equal_a_scan_after_every_kind_of_change() {
+        let mut ui = ReviewUi::default();
+        // No events, and no picks read yet.
+        assert_view_matches_scans(&mut ui, 7);
+        let events = varied_events();
+        ui.events = events.clone().into();
+        assert_view_matches_scans(&mut ui, 7);
+        let kept = ui.event_view(7);
+        assert!(kept.boss_lane.len() > 10 && kept.phases.len() > 10 && kept.logged.len() > 5);
+        assert!(kept.group_lanes.iter().all(|lane| lane.len() > 10));
+
+        // Each change below must replace the kept lists.
+        let mut last = kept;
+        let mut changed = |ui: &mut ReviewUi, encounter: u64, what: &str| {
+            let view = ui.event_view(encounter);
+            assert!(!Arc::ptr_eq(&view, &last), "{what}");
+            last = view;
+            assert_view_matches_scans(ui, encounter);
+        };
+        // Boss picks: an add's ability on, a boss's own ability off, the row hidden.
+        let add = events
+            .iter()
+            .find(|e| e.kind == EventKind::Boss && e.phase.is_none() && e.class != "Boss")
+            .unwrap()
+            .clone();
+        let own = events
+            .iter()
+            .find(|e| e.kind == EventKind::Boss && e.phase.is_none() && e.class == "Boss")
+            .unwrap()
+            .clone();
+        ui.picks().set(7, &add, true);
+        changed(&mut ui, 7, "an ability picked");
+        ui.picks().set(7, &own, false);
+        changed(&mut ui, 7, "an ability hidden");
+        ui.picks().hide_row = true;
+        changed(&mut ui, 7, "the row hidden");
+        // Picks belong to one encounter.
+        changed(&mut ui, 8, "another encounter");
+        changed(&mut ui, 7, "the first encounter again");
+        // Events arriving, recategorized, removed and replaced.
+        ui.events.edit().push(RaidEvent {
+            at_ms: 999_000,
+            ..own.clone()
+        });
+        changed(&mut ui, 7, "an event added");
+        ui.events.edit()[4].group = Some(DefensiveGroup::Utility);
+        changed(&mut ui, 7, "an event recategorized");
+        ui.events
+            .edit()
+            .retain(|event| event.kind != EventKind::Deaths);
+        changed(&mut ui, 7, "a kind removed");
+        ui.events = events.iter().rev().cloned().collect();
+        changed(&mut ui, 7, "all events replaced");
+        ui.events = events.clone().into();
+        changed(&mut ui, 7, "the same events in a new list");
+        ui.events.edit().clear();
+        changed(&mut ui, 7, "events cleared");
+        ui.boss_picks = None;
+        changed(&mut ui, 7, "picks read again");
+        // A viewer made for another recording starts with nothing kept.
+        let mut other = ReviewUi::default();
+        other.events = events.into();
+        assert_view_matches_scans(&mut other, 7);
+        assert!(ui.event_view(7).deaths.is_empty());
+    }
+
+    #[test]
+    fn pulls_compare_by_parts_exactly_as_their_built_keys_do() {
+        let (_, template, _) = fixture();
+        let mut pulls = Vec::new();
+        for report in ["abc", "abc:1", "abc:", "", ":", "1", "abc:1:2"] {
+            for id in [0, 1, 2, 12, u64::MAX] {
+                let mut pull = template.clone();
+                pull.report = report.into();
+                pull.id = id;
+                pulls.push(pull);
+            }
+        }
+        // Not part of a key.
+        let mut renamed = pulls[0].clone();
+        renamed.name.push('x');
+        renamed.start_ms += 1;
+        pulls.push(renamed);
+        let mut equal = 0;
+        for left in &pulls {
+            for right in &pulls {
+                let expected = pull_key(left) == pull_key(right);
+                assert_eq!(same_pull(left, right), expected);
+                assert_eq!(same_pull_choice(Some(left), Some(right)), expected);
+                equal += usize::from(expected);
+            }
+            assert!(!same_pull_choice(Some(left), None));
+            assert!(!same_pull_choice(None, Some(left)));
+        }
+        assert!(same_pull_choice(None, None));
+        assert_eq!(equal, pulls.len() + 2);
+    }
+
+    #[test]
+    fn pov_keys_compare_in_place_exactly_as_built_keys_do() {
+        let (_, _, stream) = fixture();
+        let mut streams = vec![stream.clone()];
+        for change in [
+            (|s| s.user_id.push('1')) as fn(&mut Stream),
+            |s| s.user_id.clear(),
+            |s| s.provider = Provider::Twitch,
+            |s| s.channel_id.push('x'),
+            |s| s.channel_id.clear(),
+            |s| s.recording_id = Some(String::new()),
+            |s| s.recording_id = Some("123".into()),
+            |s| s.recording_id = Some("1234".into()),
+            // Not part of a key.
+            |s| s.name.push('x'),
+            // Colons that move between parts can build equal keys.
+            |s| {
+                s.user_id = "a:youtube:b".into();
+                s.channel_id = "c".into()
+            },
+            |s| {
+                s.user_id = "a".into();
+                s.channel_id = "b:youtube:c".into()
+            },
+            |s| {
+                s.user_id = "a".into();
+                s.channel_id = "b".into();
+                s.recording_id = Some("c:d".into())
+            },
+            |s| {
+                s.user_id = "a".into();
+                s.channel_id = "b:c".into();
+                s.recording_id = Some("d".into())
+            },
+        ] {
+            let mut changed = stream.clone();
+            change(&mut changed);
+            streams.push(changed);
+        }
+        let mut equal = 0;
+        for left in &streams {
+            let key = pov_key(left);
+            for text in [key.as_str(), &key[1..], &key[..key.len() - 1], ""] {
+                for right in &streams {
+                    assert_eq!(is_pov_key(text, right), text == pov_key(right), "{text}");
+                }
+            }
+            assert!(!is_pov_key(&format!("{key}:"), left));
+            for right in &streams {
+                let expected = key == pov_key(right);
+                assert_eq!(same_pov(left, right), expected, "{key}");
+                equal += usize::from(expected);
+            }
+        }
+        // Each stream equals itself. The original, its renamed copy and its
+        // copy with an empty recording ID share a key, as does each colon pair.
+        assert_eq!(equal, streams.len() + 6 + 2 + 2);
+        assert!(writes_exactly("", |_| Ok(())));
+        assert!(!writes_exactly("a", |_| Ok(())));
+        let (part, number) = ("b", 1);
+        assert!(writes_exactly("ab1", |out| write!(out, "a{part}{number}")));
+        assert!(!writes_exactly("ab", |out| write!(out, "a{part}{number}")));
+    }
+
+    #[test]
+    fn painting_the_notes_tab_shows_the_notes_and_leaves_them_as_they_were() {
+        let (review, pull, _) = fixture();
+        let mut ui = ReviewUi::default();
+        ui.review = Some(review);
+        ui.active = true;
+        ui.select(pull.clone());
+        ui.notes_tab = true;
+        let notes = BossNotes {
+            encounter: pull.encounter,
+            difficulty: pull.difficulty,
+            revision: 4,
+            notes: vec![
+                boss_timeline::BossNote {
+                    at_ms: 80_000,
+                    text: "Pain point".into(),
+                },
+                boss_timeline::BossNote {
+                    at_ms: 95_000,
+                    text: "Second note".into(),
+                },
+            ],
+            syncs: Default::default(),
+            stream_syncs: Default::default(),
+            can_edit: true,
+        };
+        let paint = |ui: &mut ReviewUi| {
+            let ctx = egui::Context::default();
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let output = ctx.run_ui(egui::RawInput::default(), |egui| {
+                    egui::CentralPanel::default().show_inside(egui, |egui| {
+                        assert!(ui.draw_notes_panel(egui).is_none());
+                    });
+                });
+                texts = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            texts
+        };
+        // Not read yet: a spinner, and nothing to lend.
+        assert!(!paint(&mut ui).iter().any(|text| text == "Pain point"));
+        assert!(ui.notes.is_none());
+        ui.notes = Some(notes.clone());
+        let texts = paint(&mut ui);
+        for expected in ["Pain point", "Second note", "1:20", "1:35", "Add note"] {
+            assert!(texts.iter().any(|text| text == expected), "{expected}");
+        }
+        assert_eq!(ui.notes.as_ref(), Some(&notes));
+        assert!(ui.notes_save.is_none());
+        // Another boss's notes are neither shown nor disturbed.
+        let other = BossNotes {
+            encounter: pull.encounter + 1,
+            ..notes.clone()
+        };
+        ui.notes = Some(other.clone());
+        assert!(!paint(&mut ui).iter().any(|text| text == "Pain point"));
+        assert_eq!(ui.notes.as_ref(), Some(&other));
     }
 
     #[test]
@@ -6001,7 +6749,8 @@ mod tests {
             kind: EventKind::Defensives,
             group: Some(DefensiveGroup::Healing),
             phase: None,
-        }];
+        }]
+        .into();
         let position = ui.playback.as_ref().unwrap().seconds;
         for (rule, expect_fetch, count) in [
             (
@@ -6072,7 +6821,7 @@ mod tests {
         ui.last_attempt = Some(Instant::now());
         ui.loaded_events = vec![EventKind::Deaths, EventKind::Defensives, EventKind::Boss];
         ui.requested_events = ui.loaded_events.clone();
-        ui.events.push(RaidEvent {
+        ui.events.edit().push(RaidEvent {
             at_ms: pull.start_ms + 1000,
             actor_id: 1,
             observed_buff: false,
@@ -8435,7 +9184,7 @@ mod tests {
             .cooldowns
             .hidden_groups
             .push(DefensiveGroup::Healing);
-        review_ui.events.push(RaidEvent {
+        review_ui.events.edit().push(RaidEvent {
             at_ms: pull.start_ms + 1000,
             actor_id: 1,
             target_actor_id: None,

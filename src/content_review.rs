@@ -19,6 +19,8 @@ pub(super) struct State {
     polls: u16,
     failure: Option<String>,
     transport_retries: u8,
+    /// Set while the sample model has nothing left to change; see `Settled`.
+    settled: Option<crate::content_alignment::sampling::Settled>,
 }
 
 impl ReviewUi {
@@ -40,20 +42,24 @@ impl ReviewUi {
             }
             self.recording_match_status = Some((epoch, false));
         }
-        let desired = self.review.as_ref().and_then(|review| {
-            if self.recording_housekeeping
-                || (!self.active && (!self.metadata_only || !self.preparing_recordings))
+        let idle = self.recording_housekeeping
+            || (!self.active && (!self.metadata_only || !self.preparing_recordings));
+        let desired = {
+            let wanted = match self
+                .review
+                .as_ref()
+                .filter(|review| !idle && review.content_capability.is_some())
             {
-                return None;
-            }
-            let cap = review.content_capability.as_ref()?;
-            let plan = self.content.samples.plan(review, epoch);
-            plan.pending.map(|ticket| ticket.key).or_else(|| {
-                plan.next
-                    .map(|pull| Key::new(&review.replay, &pull, cap, epoch))
-            })
-        });
-        if self.content.key != desired {
+                Some(review) => {
+                    self.content
+                        .samples
+                        .wanted(&mut self.content.settled, review, epoch)
+                }
+                None => std::borrow::Cow::Owned(None),
+            };
+            (self.content.key != *wanted).then(|| wanted.into_owned())
+        };
+        if let Some(desired) = desired {
             if matches!(
                 self.work_action,
                 Some(Action::ContentSubmit(..) | Action::ContentPoll(..))
@@ -78,11 +84,16 @@ impl ReviewUi {
         self.apply_sample_model();
         self.adopt_verified_content_range();
         if self.active && self.playback.is_none() {
-            if let Some(pull) = self.pull.clone().filter(|pull| {
-                self.review
-                    .as_ref()
-                    .is_some_and(|review| review.content_alignment(pull).is_some())
-            }) {
+            if let Some(pull) = self
+                .pull
+                .as_ref()
+                .filter(|pull| {
+                    self.review
+                        .as_ref()
+                        .is_some_and(|review| review.content_alignment(pull).is_some())
+                })
+                .cloned()
+            {
                 self.select(pull);
                 return true;
             }
@@ -95,12 +106,14 @@ impl ReviewUi {
         let Some(review) = self.review.as_mut() else {
             return;
         };
-        self.content.samples.apply_to(review, epoch);
+        self.content
+            .samples
+            .settle(&mut self.content.settled, review, epoch);
         if self.pull.as_ref().is_some_and(|selected| {
             review
                 .alternative_pulls
                 .iter()
-                .any(|candidate| pull_key(candidate) == pull_key(selected))
+                .any(|candidate| same_pull(candidate, selected))
         }) {
             let review = self.review.take().unwrap();
             self.accept_review(review);
@@ -283,7 +296,7 @@ impl ReviewUi {
             self.content.failure = None;
             self.pull = None;
             self.playback = None;
-            self.events.clear();
+            self.events.edit().clear();
             self.requested_events.clear();
             self.loaded_events.clear();
             self.open_first_pull = false;
@@ -334,6 +347,166 @@ mod tests {
         ui.select(pull);
         ui.sync_content_selection();
         (ui, ticket)
+    }
+    /// Everything a tick's sample model decides, for comparing two viewers.
+    fn same_model(left: &ReviewUi, right: &ReviewUi) -> bool {
+        let reviews = match (&left.review, &right.review) {
+            (Some(left), Some(right)) => left.same_state(right),
+            (None, None) => true,
+            _ => false,
+        };
+        reviews
+            && left.content.key == right.content.key
+            && left.content.ticket == right.content.ticket
+            && left.content.samples == right.content.samples
+            && left.pull == right.pull
+            && left.recording_match_status == right.recording_match_status
+            && left
+                .playback
+                .as_ref()
+                .map(|p| (p.seconds, p.content_timing))
+                == right
+                    .playback
+                    .as_ref()
+                    .map(|p| (p.seconds, p.content_timing))
+            && left
+                .playback_range
+                .as_ref()
+                .map(|r| (r.start, r.end, r.precise))
+                == right
+                    .playback_range
+                    .as_ref()
+                    .map(|r| (r.start, r.end, r.precise))
+    }
+    #[test]
+    fn skipping_a_settled_sample_model_never_changes_what_a_tick_decides() {
+        use crate::content_alignment::sampling::PLANS;
+        // One viewer keeps its settled model between ticks; its twin works the
+        // model out on every tick, as every tick did before.
+        let (mut kept, ticket) = viewer();
+        let (mut fresh, _) = viewer();
+        let clock = crate::content_alignment::test_recording_clock();
+        let mut later = kept.pull.clone().unwrap();
+        later.id += 1;
+        later.start_ms += 240_000;
+        later.end_ms += 240_000;
+        let mut hidden = later.clone();
+        hidden.report = "OtherLoggerReport".into();
+        let mut running = ticket.clone();
+        running.job.status = Status::Running;
+        running.job.result = None;
+        let mut expired = ticket.clone();
+        expired.job.expires_at = 1;
+        type Step = Box<dyn Fn(&mut ReviewUi)>;
+        let steps: Vec<(&str, Step)> = vec![
+            ("nothing", Box::new(|_| ())),
+            ("a new pull", {
+                let later = later.clone();
+                Box::new(move |ui| ui.review.as_mut().unwrap().pulls.push(later.clone()))
+            }),
+            ("a submitted sample", {
+                Box::new(|ui| {
+                    let action = ui.next_content_action().unwrap();
+                    ui.mark_content_started(&action);
+                })
+            }),
+            ("a running job", {
+                let running = running.clone();
+                Box::new(move |ui| {
+                    ui.accept_content(running.clone());
+                })
+            }),
+            ("a finished job", {
+                let ticket = ticket.clone();
+                Box::new(move |ui| {
+                    ui.accept_content(ticket.clone());
+                })
+            }),
+            ("server clocks", {
+                let clock = clock.clone();
+                Box::new(move |ui| {
+                    let mut refreshed = ui.review.clone().unwrap();
+                    crate::warcraftlogs::prepared::clocks(&mut refreshed, None, 0, |_, _| {
+                        crate::content_alignment::RecordingLookup::Valid(clock.clone())
+                    });
+                    ui.accept_review(refreshed);
+                })
+            }),
+            ("another pull selected", {
+                let later = later.clone();
+                Box::new(move |ui| ui.select(later.clone()))
+            }),
+            ("another logger's copy", {
+                let hidden = hidden.clone();
+                Box::new(move |ui| {
+                    ui.review
+                        .as_mut()
+                        .unwrap()
+                        .alternative_pulls
+                        .push(hidden.clone())
+                })
+            }),
+            ("a longer recording", {
+                Box::new(|ui| ui.review.as_mut().unwrap().replay.available_seconds += 60)
+            }),
+            ("clocks withdrawn", {
+                Box::new(|ui| ui.review.as_mut().unwrap().content_timing.clear())
+            }),
+            ("an expired ticket", {
+                let expired = expired.clone();
+                Box::new(move |ui| ui.content.samples.tickets = vec![expired.clone()])
+            }),
+            ("a plan restored", {
+                let key = ticket.key.clone();
+                Box::new(move |ui| ui.content.samples.planned = Some(key.clone()))
+            }),
+            ("another alignment service", {
+                Box::new(|ui| {
+                    ui.review
+                        .as_mut()
+                        .unwrap()
+                        .content_capability
+                        .as_mut()
+                        .unwrap()
+                        .algorithm_revision = "9".repeat(64)
+                })
+            }),
+            ("another account", {
+                Box::new(|ui| ui.recording_match_status = Some((3, false)))
+            }),
+            ("no alignment service", {
+                Box::new(|ui| ui.review.as_mut().unwrap().content_capability = None)
+            }),
+            ("a closed view", Box::new(|ui| ui.active = false)),
+        ];
+        let mut settled_steps = 0;
+        let mut planned_steps = 0;
+        for (name, step) in &steps {
+            step(&mut kept);
+            step(&mut fresh);
+            for tick in 0..4 {
+                kept.sync_content_selection();
+                fresh.content.settled = None;
+                fresh.sync_content_selection();
+                assert!(same_model(&kept, &fresh), "{name}, tick {tick}");
+            }
+            // Once settled, a tick plans nothing; the twin still does.
+            let before = PLANS.with(|plans| plans.get());
+            kept.sync_content_selection();
+            let skipped = PLANS.with(|plans| plans.get()) == before;
+            fresh.content.settled = None;
+            fresh.sync_content_selection();
+            assert!(same_model(&kept, &fresh), "{name}, settled");
+            let planned = fresh
+                .review
+                .as_ref()
+                .is_some_and(|review| review.content_capability.is_some());
+            assert!(!planned || PLANS.with(|plans| plans.get()) > before);
+            settled_steps += usize::from(skipped && planned);
+            planned_steps += usize::from(planned);
+        }
+        // A stalled test thread can outlive a settled model now and then.
+        assert!(planned_steps >= 14 && settled_steps + 3 >= planned_steps);
     }
     #[test]
     fn completed_gpu_job_refreshes_server_timing_for_later_pulls_without_viewer_extrapolation() {

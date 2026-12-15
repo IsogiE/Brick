@@ -59,9 +59,9 @@ impl ArtUi {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Boss {
+pub(crate) struct Boss<'a> {
     pub id: u64,
-    pub name: String,
+    pub name: &'a str,
 }
 
 /// What the screen asks of the planner after a frame.
@@ -72,7 +72,10 @@ pub(crate) struct Outcome {
 }
 
 /// The raid's bosses in journal order, instance by instance.
-pub(crate) fn bosses(raid: &PlannedRaid, characters: Option<&CharactersView>) -> Vec<Boss> {
+pub(crate) fn bosses<'a>(
+    raid: &PlannedRaid,
+    characters: Option<&'a CharactersView>,
+) -> Vec<Boss<'a>> {
     characters
         .map_or(&[][..], |view| view.raids.as_slice())
         .iter()
@@ -81,7 +84,7 @@ pub(crate) fn bosses(raid: &PlannedRaid, characters: Option<&CharactersView>) ->
         .filter_map(|encounter| {
             Some(Boss {
                 id: encounter.get("id")?.as_u64().filter(|id| *id > 0)?,
-                name: encounter.get("name")?.as_str()?.trim().to_owned(),
+                name: encounter.get("name")?.as_str()?.trim(),
             })
         })
         .filter(|boss| !boss.name.is_empty())
@@ -127,26 +130,27 @@ fn going<'a>(
             Some((member.user_id.as_str(), character, role))
         })
         .collect();
-    going.sort_by(|a, b| {
-        let key = |entry: &(&str, Option<&CharacterRow>, Option<RaidRole>)| {
-            (
-                role_order(entry.2),
-                entry
-                    .1
-                    .and_then(|character| character.class.clone())
-                    .unwrap_or_default(),
-                entry
-                    .1
-                    .map(|character| character.name.to_lowercase())
-                    .unwrap_or_default(),
-            )
-        };
-        key(a).cmp(&key(b))
-    });
+    sort_going(&mut going);
     going
         .into_iter()
         .map(|(id, character, _)| (id, character))
         .collect()
+}
+
+/// By role, then class, then name without regard to case; ties stay as listed.
+fn sort_going(going: &mut [(&str, Option<&CharacterRow>, Option<RaidRole>)]) {
+    // Each key is worked out once, not on every comparison.
+    going.sort_by_cached_key(|(_, character, role)| {
+        (
+            role_order(*role),
+            character
+                .and_then(|character| character.class.as_deref())
+                .unwrap_or_default(),
+            character
+                .map(|character| character.name.to_lowercase())
+                .unwrap_or_default(),
+        )
+    });
 }
 
 /// One boss's groups: the officer's layout where there is one, with everyone
@@ -233,7 +237,7 @@ pub(crate) fn art_import<'a>(
     )
 }
 
-fn preset_name(raid: &PlannedRaid, number: Option<usize>, boss: &Boss) -> String {
+fn preset_name(raid: &PlannedRaid, number: Option<usize>, boss: &Boss<'_>) -> String {
     match number {
         Some(number) => format!("{} {} {number}", night_name(&raid.day), boss.name),
         None => format!("{} {}", night_name(&raid.day), boss.name),
@@ -245,7 +249,7 @@ struct Check {
     text: String,
 }
 
-fn listed(names: &[String]) -> String {
+fn listed(names: &[&str]) -> String {
     if names.len() > MAX_LISTED {
         format!(
             "{} and {} more",
@@ -269,12 +273,13 @@ fn checks(
         ok: filled == capacity || (raid.difficulty != Difficulty::Mythic && filled >= 10),
         text: format!("{filled} of {capacity} slots filled"),
     }];
-    let name_of = |member: &RosterMember| {
+    // The picked character's name, or the member's own without one.
+    fn name_of<'a>(raid: &PlannedRaid, context: &'a Context, member: &'a RosterMember) -> &'a str {
         raid.pick(&member.user_id)
             .and_then(|key| context.character(&member.user_id, key))
-            .map_or_else(|| member.name.clone(), |c| c.name.clone())
-    };
-    let twice: Vec<String> = members
+            .map_or(member.name.as_str(), |character| character.name.as_str())
+    }
+    let twice: Vec<&str> = members
         .iter()
         .filter(|member| {
             raid.pick(&member.user_id).is_some_and(|key| {
@@ -283,7 +288,7 @@ fn checks(
                     .any(|other| other.day == raid.day && other.pick(&member.user_id) == Some(key))
             })
         })
-        .map(|member| name_of(member))
+        .map(|member| name_of(raid, context, member))
         .collect();
     checks.push(if twice.is_empty() {
         Check {
@@ -297,11 +302,11 @@ fn checks(
         }
     });
     let picked = |member: &&&RosterMember| raid.pick(&member.user_id).is_some();
-    let out: Vec<String> = members
+    let out: Vec<&str> = members
         .iter()
         .filter(picked)
         .filter(|member| context.absence(&member.user_id, raid) == Some(Kind::Out))
-        .map(|member| name_of(member))
+        .map(|member| name_of(raid, context, member))
         .collect();
     if !out.is_empty() {
         checks.push(Check {
@@ -309,14 +314,14 @@ fn checks(
             text: format!("Out: {}", listed(&out)),
         });
     }
-    let saved: Vec<String> = members
+    let saved: Vec<&str> = members
         .iter()
         .filter(picked)
         .filter_map(|member| {
             let character = context.character(&member.user_id, raid.pick(&member.user_id)?)?;
             context
                 .saved(character, raid)
-                .then(|| character.name.clone())
+                .then_some(character.name.as_str())
         })
         .collect();
     if !saved.is_empty() {
@@ -325,7 +330,7 @@ fn checks(
             text: format!("Saved: {}", listed(&saved)),
         });
     }
-    let unnamed: Vec<String> = members
+    let unnamed: Vec<&str> = members
         .iter()
         .filter(picked)
         .filter(|member| context.absence(&member.user_id, raid) != Some(Kind::Out))
@@ -335,7 +340,7 @@ fn checks(
                 .and_then(art_name)
                 .is_none()
         })
-        .map(|member| name_of(member))
+        .map(|member| name_of(raid, context, member))
         .collect();
     checks.push(if unnamed.is_empty() {
         Check {
@@ -473,7 +478,7 @@ pub(crate) fn draw(
                 heading(ui, "Groups");
                 ui.add_space(4.0);
                 for (index, boss) in bosses.iter().enumerate() {
-                    if segment(ui, &boss.name, index == state.boss).clicked() {
+                    if segment(ui, boss.name, index == state.boss).clicked() {
                         state.boss = index;
                         state.selected = None;
                     }
@@ -653,7 +658,8 @@ pub(crate) fn draw(
             }
         });
         ui.add_space(12.0);
-        let copied = copied_at.is_some_and(|at| at.elapsed() < COPIED_FOR);
+        let copied_left = copied_left(copied_at, Instant::now());
+        let copied = copied_left.is_some();
         let (text, fill, stroke, color) = if copied {
             (
                 "Copied for ART",
@@ -693,8 +699,10 @@ pub(crate) fn draw(
             ui.ctx().copy_text(art_import(presets));
             copied_at = Some(Instant::now());
         }
-        if copied {
-            ui.ctx().request_repaint_after(COPIED_FOR);
+        if let Some(left) = copied_left {
+            // One frame when the label is due to change back, not one every
+            // four seconds after each frame drawn while it shows.
+            ui.ctx().request_repaint_after(left);
         }
     };
     if wide {
@@ -722,6 +730,13 @@ pub(crate) fn draw(
         outcome.changed = true;
     }
     outcome
+}
+
+/// How much longer the button reads "Copied", while it still does.
+fn copied_left(copied_at: Option<Instant>, now: Instant) -> Option<Duration> {
+    COPIED_FOR
+        .checked_sub(now.saturating_duration_since(copied_at?))
+        .filter(|left| !left.is_zero())
 }
 
 fn shares_night(raid: &PlannedRaid, others: &[&PlannedRaid]) -> bool {
@@ -769,6 +784,120 @@ mod tests {
             "preset,group,slot,character\nWed Nekzali the Bound,1,1,Lucas-Draenor\nWed Nekzali the Bound,2,1,Smygis-TwistingNether"
         );
         assert_eq!(art_name(&character("Lucas", None)), None);
+    }
+
+    #[test]
+    fn going_sorts_by_role_class_and_name_and_keeps_ties_as_listed() {
+        let classed = |name: &str, class: Option<&str>| CharacterRow {
+            name: name.into(),
+            class: class.map(Into::into),
+            ..CharacterRow::default()
+        };
+        let characters = [
+            classed("zed", Some("Mage")),
+            classed("Zed", Some("Mage")),
+            classed("ZED", Some("Mage")),
+            classed("alba", Some("Warrior")),
+            classed("Örn", Some("Druid")),
+            classed("orn", Some("Druid")),
+            classed("Nobody", None),
+            classed("", Some("Mage")),
+        ];
+        let roles = [
+            Some(RaidRole::Dps),
+            Some(RaidRole::Healer),
+            None,
+            Some(RaidRole::Tank),
+        ];
+        let mut going: Vec<(&str, Option<&CharacterRow>, Option<RaidRole>)> = Vec::new();
+        let ids: Vec<String> = (0..40).map(|index| index.to_string()).collect();
+        for (index, id) in ids.iter().enumerate() {
+            // Every seventh member has no character to go by.
+            let character = (index % 7 != 3).then(|| &characters[index * 5 % characters.len()]);
+            going.push((id.as_str(), character, roles[index * 3 % roles.len()]));
+        }
+
+        // The order as it was worked out before: keys built for every comparison.
+        let mut expected = going.clone();
+        expected.sort_by(|a, b| {
+            let key = |entry: &(&str, Option<&CharacterRow>, Option<RaidRole>)| {
+                (
+                    role_order(entry.2),
+                    entry
+                        .1
+                        .and_then(|character| character.class.clone())
+                        .unwrap_or_default(),
+                    entry
+                        .1
+                        .map(|character| character.name.to_lowercase())
+                        .unwrap_or_default(),
+                )
+            };
+            key(a).cmp(&key(b))
+        });
+        sort_going(&mut going);
+        let ids = |going: &[(&str, Option<&CharacterRow>, Option<RaidRole>)]| -> Vec<String> {
+            going.iter().map(|entry| entry.0.to_owned()).collect()
+        };
+        assert_eq!(ids(&going), ids(&expected));
+        assert_eq!(going[0].2, Some(RaidRole::Tank));
+        assert_eq!(going.last().unwrap().2, None);
+    }
+
+    #[test]
+    fn bosses_come_from_the_raids_instances_in_journal_order() {
+        let characters: CharactersView = serde_json::from_str(
+            r#"{"raids":[
+                {"id":1,"name":"First","encounters":[{"id":11,"name":" Opener "},{"id":0,"name":"Unnumbered"},{"id":12,"name":"  "},{"name":"No id"},{"id":13}]},
+                {"id":2,"name":"Skipped","encounters":[{"id":21,"name":"Elsewhere"}]},
+                {"id":3,"name":"Third","encounters":[{"id":31,"name":"Closer"}]}]}"#,
+        )
+        .unwrap();
+        let mut raid: PlannedRaid = serde_json::from_str(
+            r#"{"difficulty":"heroic","mode":"farm","day":"wed","instances":[3,1]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            bosses(&raid, Some(&characters)),
+            [
+                Boss {
+                    id: 11,
+                    name: "Opener"
+                },
+                Boss {
+                    id: 31,
+                    name: "Closer"
+                }
+            ]
+        );
+        assert!(bosses(&raid, None).is_empty());
+        raid.instances.clear();
+        assert!(bosses(&raid, Some(&characters)).is_empty());
+    }
+
+    #[test]
+    fn long_lists_of_names_are_cut_short() {
+        assert_eq!(listed(&[]), "");
+        assert_eq!(listed(&["a", "b", "c"]), "a, b, c");
+        assert_eq!(listed(&["a", "b", "c", "d", "e"]), "a, b, c and 2 more");
+    }
+
+    #[test]
+    fn copied_shows_for_four_seconds_and_asks_for_the_frame_that_ends_it() {
+        let now = Instant::now();
+        assert_eq!(copied_left(None, now), None);
+        assert_eq!(copied_left(Some(now), now), Some(COPIED_FOR));
+        let later = now + Duration::from_millis(3900);
+        assert_eq!(
+            copied_left(Some(now), later),
+            Some(Duration::from_millis(100))
+        );
+        // Exactly as before: shown while less than four seconds have passed.
+        assert_eq!(copied_left(Some(now), now + COPIED_FOR), None);
+        assert_eq!(
+            copied_left(Some(now), now + COPIED_FOR + Duration::from_secs(1)),
+            None
+        );
     }
 
     #[test]

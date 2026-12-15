@@ -47,6 +47,16 @@ struct Member {
     count: usize,
 }
 
+/// Recordings per day for the calendar's dots, for the chosen player. Counted
+/// again when the library is rebuilt or another player is chosen, which is
+/// everything the counts are made from.
+#[derive(Default)]
+struct DayCounts {
+    /// The library build and the player these were counted for.
+    counted: Option<(u64, Option<String>)>,
+    by_day: HashMap<String, usize>,
+}
+
 #[derive(Default)]
 pub struct Library {
     source: Weak<Vec<Vod>>,
@@ -65,6 +75,9 @@ pub struct Library {
     collapsed_days: HashSet<String>,
     dirty: bool,
     reset_scroll: bool,
+    /// Counts the times `prepare` rebuilt the entries.
+    generation: u64,
+    day_counts: DayCounts,
     #[cfg(test)]
     builds: usize,
     #[cfg(test)]
@@ -194,10 +207,43 @@ impl Library {
             self.month = None;
         }
         self.dirty = true;
+        self.generation += 1;
         #[cfg(test)]
         {
             self.builds += 1;
         }
+    }
+
+    /// Brings the calendar's counts up to date with the entries and the
+    /// chosen player. `source` is the one the entries were prepared from.
+    fn count_days(&mut self, source: &[Vod]) {
+        if self
+            .day_counts
+            .counted
+            .as_ref()
+            .is_some_and(|(generation, member)| {
+                *generation == self.generation && *member == self.member
+            })
+        {
+            return;
+        }
+        let by_day = &mut self.day_counts.by_day;
+        by_day.clear();
+        for entry in &self.entries {
+            if self
+                .member
+                .as_ref()
+                .is_none_or(|id| id == &source[entry.index].user_id)
+            {
+                match by_day.get_mut(entry.day.as_str()) {
+                    Some(count) => *count += 1,
+                    None => {
+                        by_day.insert(entry.day.clone(), 1);
+                    }
+                }
+            }
+        }
+        self.day_counts.counted = Some((self.generation, self.member.clone()));
     }
 
     fn filter(&mut self, source: &[Vod]) {
@@ -673,12 +719,9 @@ impl Library {
                                     MUTED,
                                 );
                             }
-                            response.on_hover_text(format!(
-                                "{}\n{} · {}",
-                                title(vod),
-                                entry.detail,
-                                entry.date
-                            ));
+                            crate::ui::hover_text_with(response, || {
+                                format!("{}\n{} · {}", title(vod), entry.detail, entry.date)
+                            });
                             let menu_rect = egui::Rect::from_center_size(
                                 egui::pos2(rect.right() - 20.0, rect.center().y),
                                 egui::vec2(30.0, 28.0),
@@ -1526,16 +1569,8 @@ impl Library {
             }
         });
         self.calendar_month = Some(month);
-        let mut counts: HashMap<&str, usize> = HashMap::new();
-        for entry in &self.entries {
-            if self
-                .member
-                .as_ref()
-                .is_none_or(|id| id == &source[entry.index].user_id)
-            {
-                *counts.entry(&entry.day).or_default() += 1;
-            }
-        }
+        self.count_days(source);
+        let counts = &self.day_counts.by_day;
         let cell = (ui.available_width() - 6.0 * 3.0) / 7.0;
         ui.add_space(4.0);
         egui::Grid::new("recording-calendar")
@@ -1589,11 +1624,11 @@ impl Library {
                                 Some(format!("{}-{:02}", month.year(), month.month() as u8));
                             self.dirty = true;
                         }
-                        response.on_hover_text(
+                        crate::ui::hover_text_with(response, || {
                             RichText::new(format!("{count} recordings"))
                                 .size(12.0)
-                                .color(TEXT),
-                        );
+                                .color(TEXT)
+                        });
                     } else {
                         ui.allocate_space(egui::vec2(cell, 25.0));
                     }
@@ -1653,6 +1688,83 @@ mod calendar_tests {
         assert!(parse_date("2024-02-29").is_some());
         assert!(parse_date("2026-02-29").is_none());
     }
+    #[test]
+    fn calendar_dots_follow_the_library_and_the_chosen_player() {
+        let vod = |id: &str, user: &str, day: &str| Vod {
+            id: id.into(),
+            user_id: user.into(),
+            name: format!("Player {user}"),
+            raid_role: None,
+            characters: Vec::new(),
+            provider: crate::streams::Provider::Youtube,
+            url: "https://www.youtube.com/watch?v=abcdefghijk".into(),
+            started_at: Some(format!("{day}T19:00:00Z")),
+            ended_at: None,
+            title: "Raid progression".into(),
+        };
+        // The counts as the calendar worked them out on every frame before.
+        let expected = |library: &Library, source: &[Vod]| {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for entry in &library.entries {
+                if library
+                    .member
+                    .as_ref()
+                    .is_none_or(|id| id == &source[entry.index].user_id)
+                {
+                    *counts.entry(entry.day.clone()).or_default() += 1;
+                }
+            }
+            counts
+        };
+        let source = Rc::new(vec![
+            vod("one", "1", "2026-09-23"),
+            vod("two", "2", "2026-09-23"),
+            vod("three", "1", "2026-09-24"),
+        ]);
+        let mut library = Library::default();
+        library.prepare(&source);
+        library.count_days(&source);
+        assert_eq!(
+            library.day_counts.by_day,
+            HashMap::from([("2026-09-23".to_owned(), 2), ("2026-09-24".to_owned(), 1)])
+        );
+
+        // Another player, and back to everyone.
+        for member in [Some("2"), Some("1"), Some("nobody"), None] {
+            library.member = member.map(Into::into);
+            library.count_days(&source);
+            assert_eq!(library.day_counts.by_day, expected(&library, &source));
+        }
+        library.member = Some("2".into());
+        library.count_days(&source);
+        assert_eq!(
+            library.day_counts.by_day,
+            HashMap::from([("2026-09-23".to_owned(), 1)])
+        );
+
+        // Unchanged, the counts are kept as they are.
+        let counted = library.day_counts.counted.clone();
+        library.prepare(&source);
+        library.count_days(&source);
+        assert_eq!(library.day_counts.counted, counted);
+
+        // A new library is counted afresh, for the player still chosen.
+        let next = Rc::new(vec![
+            vod("four", "2", "2026-09-25"),
+            vod("five", "1", "2026-09-25"),
+            vod("six", "2", "2026-09-26"),
+        ]);
+        library.prepare(&next);
+        assert_eq!(library.member.as_deref(), Some("2"));
+        library.count_days(&next);
+        assert_ne!(library.day_counts.counted, counted);
+        assert_eq!(library.day_counts.by_day, expected(&library, &next));
+        assert_eq!(
+            library.day_counts.by_day,
+            HashMap::from([("2026-09-25".to_owned(), 1), ("2026-09-26".to_owned(), 1)])
+        );
+    }
+
     #[test]
     fn calendar_combines_with_existing_player_and_search_filters() {
         let vod = |id: &str, user: &str, day: &str| Vod {

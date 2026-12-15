@@ -73,7 +73,7 @@ fn advance_guild_id() -> String {
     crate::guild::ADVANCE.into()
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Replay {
     pub provider: streams::Provider,
@@ -92,16 +92,46 @@ fn nullable_start<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<S
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-impl Replay {
-    pub fn start_ms(&self) -> Result<i64, String> {
-        time::OffsetDateTime::parse(
-            &self.started_at,
-            &time::format_description::well_known::Rfc3339,
-        )
+/// Start times longer than this are decoded each time rather than kept.
+const MAX_KEPT_START: usize = 64;
+const KEPT_STARTS: usize = 4;
+
+fn decode_start_ms(started_at: &str) -> Option<i64> {
+    time::OffsetDateTime::parse(started_at, &time::format_description::well_known::Rfc3339)
         .ok()
         .and_then(|t| i64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok())
         .filter(|t| *t > 0)
-        .ok_or_else(|| "The recording start time is unavailable.".into())
+}
+
+impl Replay {
+    pub fn start_ms(&self) -> Result<i64, String> {
+        self.known_start_ms()
+            .ok_or_else(|| "The recording start time is unavailable.".into())
+    }
+
+    /// `start_ms` without building an error message. Painting asks for the
+    /// start many times a second, so each thread keeps its last few decodings,
+    /// every one under the exact text it was decoded from.
+    pub(crate) fn known_start_ms(&self) -> Option<i64> {
+        thread_local! {
+            static DECODED: std::cell::RefCell<Vec<(String, Option<i64>)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if self.started_at.len() > MAX_KEPT_START {
+            return decode_start_ms(&self.started_at);
+        }
+        DECODED.with(|decoded| {
+            let mut decoded = decoded.borrow_mut();
+            if let Some((_, start)) = decoded.iter().find(|(text, _)| *text == self.started_at) {
+                return *start;
+            }
+            let start = decode_start_ms(&self.started_at);
+            if decoded.len() >= KEPT_STARTS {
+                decoded.remove(0);
+            }
+            decoded.push((self.started_at.clone(), start));
+            start
+        })
     }
 
     pub fn public_url(&self, seconds: u64) -> String {
@@ -118,7 +148,7 @@ impl Replay {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pull {
     pub report: String,
     pub id: u64,
@@ -243,9 +273,77 @@ pub struct Review {
     pub content_timing: HashMap<(String, u64), crate::content_alignment::Alignment>,
 }
 
+/// A `(report, fight id)` map key that can be looked up without owning the
+/// report code. It hashes and compares exactly like the owned `(String, u64)`.
+trait PullRef {
+    fn pull_ref(&self) -> (&str, u64);
+}
+impl PullRef for (String, u64) {
+    fn pull_ref(&self) -> (&str, u64) {
+        (&self.0, self.1)
+    }
+}
+impl PullRef for (&str, u64) {
+    fn pull_ref(&self) -> (&str, u64) {
+        *self
+    }
+}
+impl<'a> std::borrow::Borrow<dyn PullRef + 'a> for (String, u64) {
+    fn borrow(&self) -> &(dyn PullRef + 'a) {
+        self
+    }
+}
+impl std::hash::Hash for dyn PullRef + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.pull_ref().hash(state)
+    }
+}
+impl PartialEq for dyn PullRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.pull_ref() == other.pull_ref()
+    }
+}
+impl Eq for dyn PullRef + '_ {}
+
+/// `map.get(&(report.to_owned(), id))` without the copy of the report code.
+pub(crate) fn by_pull<'a, V>(
+    map: &'a HashMap<(String, u64), V>,
+    report: &str,
+    id: u64,
+) -> Option<&'a V> {
+    map.get(&(report, id) as &dyn PullRef)
+}
+
 impl Review {
     pub(crate) fn pull_candidates(&self) -> impl Iterator<Item = &Pull> {
         self.pulls.iter().chain(&self.alternative_pulls)
+    }
+
+    /// Whether everything a review holds is equal, field by field. A skipped
+    /// recalculation relies on this, so a new field must be compared here too.
+    pub(crate) fn same_state(&self, other: &Self) -> bool {
+        let Self {
+            replay,
+            pulls,
+            pov,
+            alternative_pulls,
+            complete_reports,
+            content_capability,
+            content_timing,
+        } = self;
+        *replay == other.replay
+            && *pov == other.pov
+            && *content_capability == other.content_capability
+            && *complete_reports == other.complete_reports
+            && *pulls == other.pulls
+            && *alternative_pulls == other.alternative_pulls
+            && content_timing.len() == other.content_timing.len()
+            && content_timing.iter().all(|(key, alignment)| {
+                other
+                    .content_timing
+                    .get(key)
+                    .is_some_and(|theirs| alignment.same_state(theirs))
+            })
     }
 
     pub(crate) fn candidate_count(&self) -> usize {
@@ -271,8 +369,7 @@ impl Review {
         let mut candidates = std::mem::take(&mut self.pulls);
         candidates.append(&mut self.alternative_pulls);
         let (pulls, alternatives) = partition_pulls(candidates, |pull| {
-            priority
-                .get(&(pull.report.clone(), pull.id))
+            by_pull(&priority, &pull.report, pull.id)
                 .copied()
                 .unwrap_or(0)
         });
@@ -305,37 +402,29 @@ impl Review {
 
     pub fn content_alignment(&self, pull: &Pull) -> Option<&crate::content_alignment::Alignment> {
         let capability = self.content_capability.as_ref()?;
-        self.content_timing
-            .get(&(pull.report.clone(), pull.id))
-            .filter(|alignment| {
-                alignment.matches(&self.replay, pull, capability)
-                    && alignment.derived.as_ref().is_none_or(|derived| {
-                        self.complete_reports.contains(&alignment.key.report)
-                            && derived.proof.matches_key(&alignment.key)
-                            && derived.sources.iter().all(|(key, version)| {
-                                self.complete_reports.contains(&key.report)
-                                    && self
-                                        .content_timing
-                                        .get(&(key.report.clone(), key.pull_id))
-                                        .is_some_and(|source| {
-                                            source.shared_clock
-                                                && source.derived.is_none()
-                                                && source.key == *key
-                                                && source.version() == *version
-                                                && self.pull_candidates().any(|candidate| {
-                                                    source.matches(
-                                                        &self.replay,
-                                                        candidate,
-                                                        capability,
-                                                    )
-                                                })
-                                        })
-                            })
-                    })
-            })
+        by_pull(&self.content_timing, &pull.report, pull.id).filter(|alignment| {
+            alignment.matches(&self.replay, pull, capability)
+                && alignment.derived.as_ref().is_none_or(|derived| {
+                    self.complete_reports.contains(&alignment.key.report)
+                        && derived.proof.matches_key(&alignment.key)
+                        && derived.sources.iter().all(|(key, version)| {
+                            self.complete_reports.contains(&key.report)
+                                && by_pull(&self.content_timing, &key.report, key.pull_id)
+                                    .is_some_and(|source| {
+                                        source.shared_clock
+                                            && source.derived.is_none()
+                                            && source.key == *key
+                                            && source.version() == *version
+                                            && self.pull_candidates().any(|candidate| {
+                                                source.matches(&self.replay, candidate, capability)
+                                            })
+                                    })
+                        })
+                })
+        })
     }
     pub fn content_required(&self) -> bool {
-        self.content_capability.is_some() || self.replay.start_ms().is_err()
+        self.content_capability.is_some() || self.replay.known_start_ms().is_none()
     }
 
     pub fn uses_content_timing(&self, _pull: &Pull) -> bool {
@@ -347,7 +436,7 @@ impl Review {
     /// Provider time is an estimate for immediate playback, never certified or
     /// stored as an alignment. Unknown-origin uploads remain watchable from zero.
     pub fn estimated_video_start(&self, pull: &Pull) -> f64 {
-        let Some(start) = self.replay.start_ms().ok() else {
+        let Some(start) = self.replay.known_start_ms() else {
             return 0.0;
         };
         ((pull.start_ms - start) as f64 / 1000.0)
@@ -2195,17 +2284,27 @@ pub(crate) fn equivalent_pull(left: &Pull, right: &Pull) -> bool {
 // Same-report duplicates keep the lowest fight ID. Cross-report candidates must
 // survive until their own clocks are known, including through encrypted caches.
 fn same_report_pulls(mut pulls: Vec<Pull>) -> Vec<Pull> {
-    pulls.sort_by_key(|p| (p.start_ms, p.report.clone(), p.id));
-    let mut seen = std::collections::HashSet::new();
-    pulls.retain(|pull| {
-        seen.insert((
-            pull.report.clone(),
-            pull.encounter,
-            pull.difficulty,
-            pull.start_ms,
-            pull.end_ms,
-        ))
+    // Compare the report codes in place: this order is recomputed whenever a
+    // review's timing changes, and a key that owns them copies each one.
+    pulls.sort_by(|a, b| {
+        (a.start_ms, a.report.as_str(), a.id).cmp(&(b.start_ms, b.report.as_str(), b.id))
     });
+    let mut seen = std::collections::HashSet::new();
+    let first: Vec<bool> = pulls
+        .iter()
+        .map(|pull| {
+            seen.insert((
+                pull.report.as_str(),
+                pull.encounter,
+                pull.difficulty,
+                pull.start_ms,
+                pull.end_ms,
+            ))
+        })
+        .collect();
+    drop(seen);
+    let mut first = first.into_iter();
+    pulls.retain(|_| first.next().unwrap_or(true));
     pulls
 }
 
@@ -2739,6 +2838,111 @@ fn number_ms(value: &Value) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_pull_lookup_finds_exactly_what_an_owned_key_finds() {
+        let mut map: HashMap<(String, u64), u32> = HashMap::new();
+        let reports = ["", "a", "ab", "AbCdEfGhIjKlMnOp", "AbCdEfGhIjKlMnOq"];
+        for (index, report) in reports.iter().enumerate() {
+            for id in [0, 1, u64::MAX] {
+                if (index as u64).wrapping_add(id) % 2 == 0 {
+                    map.insert((report.to_string(), id), map.len() as u32);
+                }
+            }
+        }
+        assert!(map.len() > 4);
+        for report in reports.iter().chain(&["b", "AbCdEfGhIjKlMnO"]) {
+            for id in [0, 1, 2, u64::MAX] {
+                assert_eq!(
+                    by_pull(&map, report, id),
+                    map.get(&(report.to_string(), id)),
+                    "{report}:{id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kept_start_times_always_equal_a_fresh_decoding() {
+        let texts = [
+            "",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00.250Z",
+            "2026-01-01T01:00:00+01:00",
+            "2026-01-01 00:00:00",
+            "1969-12-31T23:59:59Z",
+            "1970-01-01T00:00:00Z",
+            "not a time",
+            "2026-02-03T04:05:06Z",
+        ];
+        let mut replay = crate::content_alignment::test_ticket().0;
+        // More texts than are kept, twice over and in both directions.
+        for text in texts.iter().chain(texts.iter().rev()).chain(&texts) {
+            replay.started_at = text.to_string();
+            for _ in 0..2 {
+                assert_eq!(replay.known_start_ms(), decode_start_ms(text), "{text}");
+                assert_eq!(replay.start_ms().ok(), decode_start_ms(text), "{text}");
+            }
+        }
+        assert_eq!(
+            decode_start_ms("2026-01-01T00:00:00.250Z"),
+            Some(1_767_225_600_250)
+        );
+        assert_eq!(decode_start_ms("1970-01-01T00:00:00Z"), None);
+        replay.started_at = format!("2026-01-01T00:00:00.{}Z", "0".repeat(MAX_KEPT_START));
+        assert_eq!(replay.known_start_ms(), decode_start_ms(&replay.started_at));
+        replay.started_at.clear();
+        assert_eq!(
+            replay.start_ms().unwrap_err(),
+            "The recording start time is unavailable."
+        );
+    }
+
+    #[test]
+    fn same_report_duplicates_drop_in_the_order_an_owned_key_gives() {
+        // The definition `same_report_pulls` must keep.
+        fn owned(mut pulls: Vec<Pull>) -> Vec<Pull> {
+            pulls.sort_by_key(|p| (p.start_ms, p.report.clone(), p.id));
+            let mut seen = std::collections::HashSet::new();
+            pulls.retain(|pull| {
+                seen.insert((
+                    pull.report.clone(),
+                    pull.encounter,
+                    pull.difficulty,
+                    pull.start_ms,
+                    pull.end_ms,
+                ))
+            });
+            pulls
+        }
+        let template = crate::content_alignment::test_ticket().1;
+        let mut pulls = Vec::new();
+        // A small generator: every mix of report, bounds, boss and fight ID.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |modulus: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % modulus
+        };
+        for index in 0..400 {
+            let mut pull = template.clone();
+            pull.report = ["ReportA", "ReportB", "Report"][next(3) as usize].into();
+            pull.id = next(6) + 1;
+            pull.encounter += next(2);
+            pull.difficulty += next(2);
+            pull.start_ms += next(4) as i64 * 1_000;
+            pull.end_ms += next(3) as i64 * 1_000;
+            // Tell rows apart that are equal in every compared field.
+            pull.name = format!("row {index}");
+            pulls.push(pull);
+        }
+        let expected = owned(pulls.clone());
+        let actual = same_report_pulls(pulls.clone());
+        assert!(expected.len() > 20 && expected.len() < pulls.len());
+        assert_eq!(actual, expected);
+        assert!(same_report_pulls(Vec::new()).is_empty());
+    }
 
     #[test]
     fn verified_logger_choice_preserves_chronological_group_numbers() {

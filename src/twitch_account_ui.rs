@@ -149,8 +149,10 @@ impl TwitchUi {
         self.next_check = None;
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
-        let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
+        // Wakes the window when the worker answers, and when it ends without
+        // an answer: nothing else redraws while a wait shows.
+        let tx = crate::guild_ui::Answer::new(tx, ctx);
         crate::guild::spawn(move || {
             let mut account = account;
             let result =
@@ -163,8 +165,7 @@ impl TwitchUi {
                     Action::Connect => account.connect(&access, &cancel),
                     Action::Disconnect => account.disconnect(&access, &cancel),
                 });
-            let _ = tx.send((account, result));
-            ctx.request_repaint();
+            tx.send((account, result));
         });
         self.work = Some(rx);
     }
@@ -229,7 +230,10 @@ impl TwitchUi {
         });
         if self.busy() && self.foreground {
             ui.horizontal(|ui| {
-                ui.spinner();
+                // The worker wakes egui when it ends, so the wait needs no
+                // animation and no frames of its own.
+                let size = ui.spacing().interact_size.y;
+                crate::ui::busy_indicator(ui, size, crate::ui::info_accent());
                 ui.label(if self.cancellation_pending() {
                     "Cancelling…"
                 } else if self.connecting {
@@ -315,6 +319,32 @@ mod tests {
         assert!(labels.contains(&"Forget channel"));
         assert!(!panel.busy());
         assert!(panel.channel().is_none());
+    }
+
+    #[test]
+    fn waiting_for_a_channel_asks_for_no_frames_of_its_own() {
+        let ctx = egui::Context::default();
+        let mut panel = TwitchUi::default();
+        let (_tx, rx) = mpsc::channel();
+        panel.work = Some(rx);
+        panel.foreground = true;
+        panel.connecting = true;
+        let mut delay = Duration::ZERO;
+        let mut waiting = false;
+        for _ in 0..5 {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                panel.draw_connection_control(ui);
+            });
+            delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            waiting = output.shapes.iter().any(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => text.galley.text() == "Choosing channel…",
+                _ => false,
+            });
+        }
+        // The worker's own wake-up ends the wait; until then the row is still.
+        assert!(waiting);
+        assert_eq!(delay, Duration::MAX);
+        assert!(panel.busy());
     }
 
     #[test]
