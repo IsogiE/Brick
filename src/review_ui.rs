@@ -4393,12 +4393,13 @@ impl ReviewUi {
                 .strong()
                 .color(MUTED),
         );
-        let pulls = self
+        // The list is painted many times a second: read the pulls where they
+        // are, and copy only the one that is clicked.
+        let Some(review) = self
             .review
             .as_ref()
-            .map(|r| r.pulls.clone())
-            .unwrap_or_default();
-        if pulls.is_empty() {
+            .filter(|review| !review.pulls.is_empty())
+        else {
             ui.add(
                 egui::Label::new(
                     RichText::new("Select a POV to load its pulls.")
@@ -4408,19 +4409,12 @@ impl ReviewUi {
                 .wrap(),
             );
             return None;
-        }
+        };
+        let pulls = review.pulls.as_slice();
         // Verified positions come from the server's measurement of this
         // recording; the rest are the log time against the recording's start.
-        let precise = |pull: &Pull| {
-            self.review
-                .as_ref()
-                .is_some_and(|review| review.has_precise_timing(pull))
-        };
-        if self
-            .review
-            .as_ref()
-            .is_some_and(|review| review.pov == crate::warcraftlogs::PovMatch::Unconfirmed)
-        {
+        let precise = |pull: &Pull| review.has_precise_timing(pull);
+        if review.pov == crate::warcraftlogs::PovMatch::Unconfirmed {
             ui.add_space(4.0);
             ui.add(egui::Label::new(RichText::new(POV_WARNING).small().color(WARNING)).wrap());
         }
@@ -4440,16 +4434,21 @@ impl ReviewUi {
         } else {
             self.pull_filter = 0;
         }
-        let query = self.pull_search.to_lowercase();
-        let current = self.pull.as_ref().map(|p| (p.report.clone(), p.id));
-        let follow = current != self.scroll_pull;
-        self.scroll_pull = current;
+        let query = crate::stream_widgets::PullSearch::new(&self.pull_search.to_lowercase());
+        let follow = match (&self.pull, &self.scroll_pull) {
+            (Some(pull), Some((report, id))) => pull.report != *report || pull.id != *id,
+            (None, None) => false,
+            _ => true,
+        };
+        if follow {
+            self.scroll_pull = self.pull.as_ref().map(|p| (p.report.clone(), p.id));
+        }
         // Number the complete recording before grouping or filtering, exactly
         // like the workspace/fullscreen selector. Logger fight IDs are keys.
         let numbers: std::collections::HashMap<_, _> = pulls
             .iter()
             .enumerate()
-            .map(|(index, pull)| ((pull.report.clone(), pull.id), index + 1))
+            .map(|(index, pull)| ((pull.report.as_str(), pull.id), index + 1))
             .collect();
         let groups = crate::stream_widgets::encounter_groups(pulls);
         let mut selected = None;
@@ -4471,27 +4470,25 @@ impl ReviewUi {
                             .reduce(f64::min);
                         let filtered: Vec<_> = group
                             .iter()
+                            .copied()
                             .filter(|p| {
-                                crate::stream_widgets::pull_matches_search(
-                                    p,
-                                    numbers[&(p.report.clone(), p.id)],
-                                    &query,
-                                ) && match if p.difficulty == 10 {
-                                    0
-                                } else {
-                                    self.pull_filter
-                                } {
-                                    1 => {
-                                        best.is_some()
-                                            && if p.kill {
-                                                best == Some(0.0)
-                                            } else {
-                                                p.remaining == best
-                                            }
+                                query.matches(p, numbers[&(p.report.as_str(), p.id)])
+                                    && match if p.difficulty == 10 {
+                                        0
+                                    } else {
+                                        self.pull_filter
+                                    } {
+                                        1 => {
+                                            best.is_some()
+                                                && if p.kill {
+                                                    best == Some(0.0)
+                                                } else {
+                                                    p.remaining == best
+                                                }
+                                        }
+                                        2 => p.kill,
+                                        _ => true,
                                     }
-                                    2 => p.kill,
-                                    _ => true,
-                                }
                             })
                             .collect();
                         if filtered.is_empty() {
@@ -4525,7 +4522,7 @@ impl ReviewUi {
                                 ui.set_width((ui.available_width()).max(120.0));
                                 if crate::stream_widgets::encounter_header(
                                     ui,
-                                    &group[0],
+                                    group[0],
                                     group.len(),
                                     best,
                                     killed,
@@ -4550,7 +4547,7 @@ impl ReviewUi {
                                         let mut response = crate::stream_widgets::pull(
                                             ui,
                                             pull,
-                                            numbers[&(pull.report.clone(), pull.id)],
+                                            numbers[&(pull.report.as_str(), pull.id)],
                                             active,
                                             is_best,
                                             timing,
@@ -4663,6 +4660,73 @@ mod tests {
                 vec![3, 1, 2]
             );
         }
+    }
+
+    #[test]
+    fn a_long_pull_list_paints_only_visible_cards_and_still_follows_the_selection() {
+        let (mut review, template, _) = fixture();
+        review.pulls = (0..120)
+            .map(|index| {
+                let mut pull = template.clone();
+                pull.id = index + 1;
+                pull.start_ms += index as i64 * 300_000;
+                pull.end_ms += index as i64 * 300_000;
+                pull
+            })
+            .collect();
+        let numbers = |review_ui: &mut ReviewUi, ctx: &egui::Context| {
+            let mut output = None;
+            // Long enough for the animated scroll to a new selection to end.
+            for _ in 0..90 {
+                output = Some(ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(340.0, 600.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        review_ui.draw_pulls(ui, false);
+                    },
+                ));
+            }
+            output
+                .unwrap()
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => text
+                        .galley
+                        .text()
+                        .strip_prefix('#')
+                        .filter(|label| label.contains("   "))
+                        .and_then(|s| s.split_whitespace().next())
+                        .and_then(|s| s.parse::<usize>().ok()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut review_ui = ReviewUi::default();
+        review_ui.review = Some(review.clone());
+        let ctx = egui::Context::default();
+        // Nothing selected: the top of the list, in order, and not all of it.
+        let top = numbers(&mut review_ui, &ctx);
+        assert_eq!(top[..5], [1, 2, 3, 4, 5]);
+        assert!(top.len() < 20, "{top:?}");
+        assert!(top.windows(2).all(|pair| pair[1] == pair[0] + 1));
+        // Selecting a late pull scrolls to it across the unpainted cards.
+        review_ui.pull = Some(review.pulls[99].clone());
+        let followed = numbers(&mut review_ui, &ctx);
+        assert!(followed.contains(&100), "{followed:?}");
+        assert!(
+            !followed.contains(&1) && followed.len() < 20,
+            "{followed:?}"
+        );
+        assert!(followed.windows(2).all(|pair| pair[1] == pair[0] + 1));
+        // A search still sees every pull, on or off screen.
+        review_ui.pull_search = "#117".into();
+        assert_eq!(numbers(&mut review_ui, &ctx), [117]);
     }
 
     #[test]
