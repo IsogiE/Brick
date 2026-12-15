@@ -6523,17 +6523,28 @@ mod tests {
             streams.push(changed);
         }
         let mut equal = 0;
-        for left in &streams {
+        // A failure names its streams by position. Keys hold user IDs, and the
+        // release scan does not let a message print those.
+        for (l, left) in streams.iter().enumerate() {
             let key = pov_key(left);
-            for text in [key.as_str(), &key[1..], &key[..key.len() - 1], ""] {
-                for right in &streams {
-                    assert_eq!(is_pov_key(text, right), text == pov_key(right), "{text}");
+            let texts = [key.as_str(), &key[1..], &key[..key.len() - 1], ""];
+            for (cut, text) in texts.into_iter().enumerate() {
+                for (r, right) in streams.iter().enumerate() {
+                    assert_eq!(
+                        is_pov_key(text, right),
+                        text == pov_key(right),
+                        "stream {l}, text {cut}, against stream {r}"
+                    );
                 }
             }
             assert!(!is_pov_key(&format!("{key}:"), left));
-            for right in &streams {
+            for (r, right) in streams.iter().enumerate() {
                 let expected = key == pov_key(right);
-                assert_eq!(same_pov(left, right), expected, "{key}");
+                assert_eq!(
+                    same_pov(left, right),
+                    expected,
+                    "stream {l} against stream {r}"
+                );
                 equal += usize::from(expected);
             }
         }
