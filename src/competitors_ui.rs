@@ -392,11 +392,15 @@ fn found_label(ui: &mut egui::Ui, state: Option<&CheckState>, missing: &str) {
             // One line of text tall, not as tall as the fields around it.
             let line = ui.text_style_height(&egui::TextStyle::Body);
             let size = egui::vec2(ui.available_width(), line);
-            ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                tick(ui, KILL);
-                ui.label(RichText::new(&found.name).color(KILL));
-            });
+            ui.allocate_ui_with_layout(
+                size,
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    tick(ui, KILL);
+                    ui.label(RichText::new(&found.name).color(KILL));
+                },
+            );
         }
         Some(CheckState::Done(None)) => {
             ui.label(RichText::new(missing).color(ERROR));
@@ -3503,7 +3507,11 @@ mod tests {
             guild: "Echo".into(),
             visible: true,
             // The first stream's Twitch channel was found, the second has none.
-            povs: vec![pov("Meeres", "meerestv"), pov("Uggz", ""), pov("Hearth", "")],
+            povs: vec![
+                pov("Meeres", "meerestv"),
+                pov("Uggz", ""),
+                pov("Hearth", ""),
+            ],
             ..Default::default()
         });
         view.setup = Some(setup);
@@ -3540,19 +3548,35 @@ mod tests {
         let one = |wanted: &str| all(wanted)[0];
 
         // Section 1: every label on one line, every box's text on one line.
-        let labels = ["Name raiders see", "Region", "Realm", "Guild name on Raider.IO"];
+        let labels = [
+            "Name raiders see",
+            "Region",
+            "Realm",
+            "Guild name on Raider.IO",
+        ];
         for label in labels {
-            assert!((one(label).top() - one("Name raiders see").top()).abs() < 0.5, "{label}");
+            assert!(
+                (one(label).top() - one("Name raiders see").top()).abs() < 0.5,
+                "{label}"
+            );
         }
         let guild_row = one("tarren-mill").center().y;
         assert!((one("EU").center().y - guild_row).abs() < 1.0);
 
         // Section 2: the same, in each stream row, with the Remove button too.
-        let labels = ["Role", "Stream name", "Twitch channel link", "YouTube channel link (optional)"];
+        let labels = [
+            "Role",
+            "Stream name",
+            "Twitch channel link",
+            "YouTube channel link (optional)",
+        ];
         for label in labels {
             assert_eq!(all(label).len(), 3, "{label}");
             for (row, rect) in all(label).iter().enumerate() {
-                assert!((rect.top() - all("Role")[row].top()).abs() < 0.5, "{label} in row {row}");
+                assert!(
+                    (rect.top() - all("Role")[row].top()).abs() < 0.5,
+                    "{label} in row {row}"
+                );
             }
         }
         let first_row = one("Meeres").center().y;
@@ -3561,7 +3585,10 @@ mod tests {
         }
         // A row is as tall with the "✓ found" line under Twitch as without it.
         let roles = all("Role");
-        let gaps = (roles[1].top() - roles[0].top(), roles[2].top() - roles[1].top());
+        let gaps = (
+            roles[1].top() - roles[0].top(),
+            roles[2].top() - roles[1].top(),
+        );
         assert!((gaps.0 - gaps.1).abs() < 0.5, "{gaps:?}");
         // The boxes are as tall in both sections.
         assert!(
