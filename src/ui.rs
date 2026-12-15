@@ -1887,6 +1887,16 @@ impl eframe::App for BrickApp {
         if self.initial_visibility_applied {
             if let Some(window) = frame.winit_window() {
                 let visible = window.is_visible();
+                // On X11 winit answers this by asking the server and waiting
+                // for the reply. Eframe asked for this very frame and passes
+                // the answer along, so read that instead of asking again.
+                // Wayland has no answer (None), which winit gives at no cost.
+                #[cfg(target_os = "linux")]
+                let minimized = (!self.native_wayland)
+                    .then(|| reported_minimized(ctx))
+                    .flatten()
+                    .or_else(|| window.is_minimized());
+                #[cfg(not(target_os = "linux"))]
                 let minimized = window.is_minimized();
                 #[cfg(target_os = "windows")]
                 if !self.window_visible && visible == Some(true) && minimized == Some(false) {
@@ -2051,6 +2061,19 @@ impl eframe::App for BrickApp {
         }
         ctx.request_repaint_after(self.next_repaint_after());
     }
+}
+
+/// Whether the main window is minimized, as eframe read it from the window
+/// when it prepared the frame now running.
+#[cfg(target_os = "linux")]
+fn reported_minimized(ctx: &egui::Context) -> Option<bool> {
+    ctx.input(|input| {
+        input
+            .raw
+            .viewports
+            .get(&egui::ViewportId::ROOT)
+            .and_then(|viewport| viewport.minimized)
+    })
 }
 
 pub fn load_window_icon() -> Option<egui::IconData> {
@@ -2872,6 +2895,23 @@ pub(crate) mod tests {
     }
     use super::*;
     use eframe::App as _;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_minimized_state_is_the_one_eframe_read_for_the_frame() {
+        let ctx = egui::Context::default();
+        for reported in [Some(true), Some(false), None] {
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .minimized = reported;
+            let mut read = Some(reported != Some(true));
+            let _ = ctx.run_ui(input, |ui| read = reported_minimized(ui.ctx()));
+            assert_eq!(read, reported);
+        }
+    }
 
     // No disk, network, tray, or saved user session is needed to exercise scheduling.
     fn app() -> BrickApp {
