@@ -149,8 +149,10 @@ impl TwitchUi {
         self.next_check = None;
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
-        let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
+        // Wakes the window when the worker answers, and when it ends without
+        // an answer: nothing else redraws while a wait shows.
+        let tx = crate::guild_ui::Answer::new(tx, ctx);
         crate::guild::spawn(move || {
             let mut account = account;
             let result =
@@ -163,8 +165,7 @@ impl TwitchUi {
                     Action::Connect => account.connect(&access, &cancel),
                     Action::Disconnect => account.disconnect(&access, &cancel),
                 });
-            let _ = tx.send((account, result));
-            ctx.request_repaint();
+            tx.send((account, result));
         });
         self.work = Some(rx);
     }

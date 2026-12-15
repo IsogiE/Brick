@@ -517,7 +517,9 @@ impl ProfileUi {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
+        // Wakes the window when the worker answers, and when it ends without
+        // an answer: nothing else redraws while a wait shows.
+        let tx = crate::guild_ui::Answer::new(tx, ctx);
         let own_id = self.user_id.clone();
         self.last_fetch = Some(Instant::now());
         self.saving = !matches!(operation, Operation::Load);
@@ -535,12 +537,11 @@ impl ProfileUi {
                             token.ok_or_else(|| "Sign in again to link Battle.net.".to_string())
                         })
                         .and_then(|token| link_battlenet(&token, &expected_user, &cancel));
-                    let _ = tx.send(Completed {
+                    tx.send(Completed {
                         target: own_id,
                         saved: true,
                         result,
                     });
-                    ctx.request_repaint();
                     return;
                 }
                 Operation::Unlink => (
@@ -583,12 +584,11 @@ impl ProfileUi {
                 .and_then(|token| {
                     presence::profile_request(method, &path, &token, &expected_user, body.as_ref())
                 });
-            let _ = tx.send(Completed {
+            tx.send(Completed {
                 target,
                 saved,
                 result,
             });
-            ctx.request_repaint();
         });
     }
 }

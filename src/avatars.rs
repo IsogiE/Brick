@@ -210,7 +210,7 @@ fn load(disk: &Disk, link: &str) -> Result<egui::ColorImage, String> {
 fn finish(disk: &Disk) {
     if let Some((number, packed)) = snapshot(disk) {
         write_snapshot(disk, number, || {
-            let _ = crate::protected_cache::save(CACHE_SCOPE, &packed);
+            crate::protected_cache::save(CACHE_SCOPE, &packed).is_ok()
         });
     }
 }
@@ -248,13 +248,13 @@ fn snapshot(disk: &Disk) -> Option<(u64, Vec<u8>)> {
 
 /// Writes a snapshot unless a newer one is already written. Snapshots are
 /// written one at a time, and never while `state` is held: encrypting and
-/// syncing the file, and at times the keyring, can take a while.
-fn write_snapshot(disk: &Disk, number: u64, write: impl FnOnce()) {
+/// syncing the file, and at times the keyring, can take a while. A write that
+/// failed does not count, so an older snapshot may still be written after it.
+fn write_snapshot(disk: &Disk, number: u64, write: impl FnOnce() -> bool) {
     let Ok(mut written) = disk.written.lock() else {
         return;
     };
-    if *written < number {
-        write();
+    if *written < number && write() {
         *written = number;
     }
 }
@@ -443,9 +443,21 @@ mod tests {
         assert_eq!(unpack(&packed).unwrap().len(), 2);
 
         let mut file = Vec::new();
-        write_snapshot(&disk, newer, || file.push(newer));
-        write_snapshot(&disk, older, || file.push(older));
-        assert_eq!(file, [newer]);
+        // A newer snapshot that could not be written leaves room for an older one.
+        write_snapshot(&disk, newer, || false);
+        write_snapshot(&disk, older, || {
+            file.push(older);
+            true
+        });
+        write_snapshot(&disk, newer, || {
+            file.push(newer);
+            true
+        });
+        write_snapshot(&disk, older, || {
+            file.push(older);
+            true
+        });
+        assert_eq!(file, [older, newer]);
     }
 
     #[test]
@@ -467,6 +479,7 @@ mod tests {
                     writing_tx.send(()).unwrap();
                     // The write takes as long as the test needs.
                     let _ = done_rx.recv();
+                    true
                 });
             }
         });
