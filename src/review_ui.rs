@@ -702,12 +702,25 @@ impl ReviewUi {
         if self.recording_housekeeping || self.content.manual_report.is_some() {
             return Some(false);
         }
+        // An estimated cached review must first ask the server for already saved
+        // GPU timing. Warm precise reviews still open without the WCL worker.
+        // This runs on every tick until a review arrives, so the entry is
+        // judged where it lies and copied only once it is taken.
+        let open_first_pull = self.open_first_pull;
+        let usable = |review: &Review| {
+            !(open_first_pull
+                && review.content_required()
+                && review
+                    .pulls
+                    .first()
+                    .is_some_and(|pull| review.content_alignment(pull).is_none()))
+        };
         let entry = match self.prepared.try_lock() {
             Ok(cache) => {
                 let entry = if self.metadata_only {
-                    cache.get(stream)
+                    cache.get_if(stream, usable)
                 } else {
-                    cache.for_display(stream)
+                    cache.for_display_if(stream, usable)
                 };
                 entry.map(|entry| (entry, cache.preferences.clone()))
             }
@@ -717,18 +730,6 @@ impl ReviewUi {
         let Some((entry, preferences)) = entry else {
             return Some(false);
         };
-        // An estimated cached review must first ask the server for already saved
-        // GPU timing. Warm precise reviews still open without the WCL worker.
-        if self.open_first_pull
-            && entry.review.content_required()
-            && entry
-                .review
-                .pulls
-                .first()
-                .is_some_and(|pull| entry.review.content_alignment(pull).is_none())
-        {
-            return Some(false);
-        }
         self.recording_match_status = Some(entry.status);
         self.connected = true;
         self.connection_checked = true;
@@ -825,13 +826,13 @@ impl ReviewUi {
                                     self.notice = None;
                                 } else {
                                     self.accept_cooldown_preferences(preferences);
-                                    if let Some(entry) = stream.and_then(|stream| {
+                                    if let Some(samples) = stream.and_then(|stream| {
                                         self.prepared
                                             .lock()
                                             .ok()
-                                            .and_then(|cache| cache.get(stream))
+                                            .and_then(|cache| cache.samples(stream))
                                     }) {
-                                        self.content.samples = entry.sampling;
+                                        self.content.samples = samples;
                                     }
                                     changed |= self.accept_review(review);
                                     changed |= self.restore_pov_position();

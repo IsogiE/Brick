@@ -156,14 +156,39 @@ impl Cache {
     }
 
     pub fn get(&self, stream: &Stream) -> Option<Entry> {
-        self.find(stream).cloned()
+        self.get_if(stream, |_| true)
+    }
+
+    /// `get`, copying the entry only when `accept` takes its review. A viewer
+    /// without pulls asks on every tick, and may turn the entry down.
+    pub fn get_if(&self, stream: &Stream, accept: impl FnOnce(&Review) -> bool) -> Option<Entry> {
+        self.find(stream)
+            .filter(|entry| accept(&entry.review))
+            .cloned()
+    }
+
+    /// The sample tickets `get` would return, without the rest of its entry.
+    pub fn samples(&self, stream: &Stream) -> Option<crate::content_alignment::sampling::Snapshot> {
+        self.find(stream).map(|entry| entry.sampling.clone())
     }
 
     /// Keep known pulls available while the authenticated worker refreshes them.
     /// Refresh callers still use `get`, so a displayed snapshot cannot suppress
     /// polling for new pulls. Account reset and broadcast identity apply to both.
     pub fn for_display(&self, stream: &Stream) -> Option<Entry> {
-        let mut entry = self.retained(stream)?.clone();
+        self.for_display_if(stream, |_| true)
+    }
+
+    /// `for_display`, copying the entry only when `accept` takes its review.
+    pub fn for_display_if(
+        &self,
+        stream: &Stream,
+        accept: impl FnOnce(&Review) -> bool,
+    ) -> Option<Entry> {
+        let mut entry = self
+            .retained(stream)
+            .filter(|entry| accept(&entry.review))?
+            .clone();
         entry
             .clocks
             .retain(|(key, clock)| clock.alignment(key).is_some());
@@ -939,6 +964,64 @@ mod tests {
         let plan = samples.plan(&review, 0);
         assert_eq!(plan.pending.unwrap().key, ticket.key);
         assert!(plan.next.is_none());
+    }
+
+    #[test]
+    fn judging_an_entry_in_place_returns_what_a_copy_would_or_nothing() {
+        let (stream, review, clocks) = fixture();
+        let mut cache = Cache::default();
+        cache.insert(
+            &stream,
+            review.clone(),
+            (clocks[0].0.auth_epoch, true),
+            clocks.clone(),
+        );
+        let mut samples = crate::content_alignment::sampling::Snapshot::default();
+        samples.planned = Some(clocks[0].0.clone());
+        cache.set_samples(&stream, samples.clone());
+        let same = |left: Option<Entry>, right: Option<Entry>| match (left, right) {
+            (Some(left), Some(right)) => {
+                left.review.same_state(&right.review)
+                    && left.status == right.status
+                    && left.sampling == right.sampling
+                    && left.at == right.at
+                    && left.clocks.len() == right.clocks.len()
+                    && left
+                        .clocks
+                        .iter()
+                        .zip(&right.clocks)
+                        .all(|(a, b)| a.0 == b.0)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        let mut seen = 0;
+        let mut count = |candidate: &Review| {
+            seen += 1;
+            candidate.same_state(&cache.entries[0].review)
+        };
+        assert!(same(cache.get_if(&stream, &mut count), cache.get(&stream)));
+        assert!(same(
+            cache.for_display_if(&stream, &mut count),
+            cache.for_display(&stream)
+        ));
+        assert_eq!(seen, 2);
+        assert!(cache.get(&stream).is_some() && cache.for_display(&stream).is_some());
+        assert!(cache.get_if(&stream, |_| false).is_none());
+        assert!(cache.for_display_if(&stream, |_| false).is_none());
+        assert_eq!(cache.samples(&stream), Some(samples));
+        // A stale entry is still shown, never refreshed from, and never judged
+        // by the refresh path.
+        cache.entries[0].at = Instant::now() - TTL;
+        assert!(cache.get_if(&stream, |_| panic!("stale")).is_none());
+        assert!(cache.samples(&stream).is_none());
+        assert!(same(
+            cache.for_display_if(&stream, |_| true),
+            cache.for_display(&stream)
+        ));
+        let mut other = stream.clone();
+        other.user_id.push('9');
+        assert!(cache.for_display_if(&other, |_| panic!("absent")).is_none());
     }
 
     #[test]
