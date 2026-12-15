@@ -1079,8 +1079,8 @@ impl BrickApp {
             }
             return;
         }
-        if self.display_status().is_some() {
-            self.draw_status_panel(ui);
+        if let Some(status) = self.display_status() {
+            self.draw_status_panel(ui, &status);
             ui.add_space(18.0);
         }
         if !self.view.settings.clients.is_empty() {
@@ -1309,8 +1309,11 @@ impl BrickApp {
 
     fn draw_login_screen(&mut self, ui: &mut egui::Ui) {
         let canvas = ui.max_rect();
-        let state = self.auth_state.clone();
-        let (title, detail, button_text, button_enabled) = login_copy(&state);
+        let state = &self.auth_state;
+        let (title, detail, button_text, button_enabled) = login_copy(state);
+        // Clicks act once the state is no longer borrowed.
+        let mut sign_in = false;
+        let mut sign_out = false;
         let panel_width = canvas.width().clamp(320.0, 420.0);
         let panel_height = match state {
             AuthUiState::Denied(_) | AuthUiState::Retrying => 350.0,
@@ -1336,7 +1339,8 @@ impl BrickApp {
         );
 
         let inner_rect = panel_rect.shrink2(egui::vec2(34.0, 32.0));
-        let content_height = login_content_height(&state);
+        let content_height = login_content_height(state);
+        let retrying = matches!(state, AuthUiState::Retrying);
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(inner_rect)
@@ -1366,11 +1370,7 @@ impl BrickApp {
                         .add_sized(egui::vec2(236.0, 46.0), login_button(button_text))
                         .clicked()
                     {
-                        if matches!(state, AuthUiState::Retrying) {
-                            self.start_auth_refresh();
-                        } else {
-                            self.start_discord_login();
-                        }
+                        sign_in = true;
                     }
                 } else {
                     ui.add_enabled_ui(false, |ui| {
@@ -1384,11 +1384,21 @@ impl BrickApp {
                         .add_sized(egui::vec2(236.0, 36.0), login_secondary_button("Log out"))
                         .clicked()
                     {
-                        self.request_sign_out();
+                        sign_out = true;
                     }
                 }
             },
         );
+        if sign_in {
+            if retrying {
+                self.start_auth_refresh();
+            } else {
+                self.start_discord_login();
+            }
+        }
+        if sign_out {
+            self.request_sign_out();
+        }
         let privacy = ui.scope_builder(
             egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
                 egui::pos2(panel_rect.left(), panel_rect.bottom() + 12.0),
@@ -1474,10 +1484,7 @@ impl BrickApp {
         }
     }
 
-    fn draw_status_panel(&self, ui: &mut egui::Ui) {
-        let Some(status) = self.display_status() else {
-            return;
-        };
+    fn draw_status_panel(&self, ui: &mut egui::Ui, status: &DisplayStatus) {
         let row_height = if status.detail.is_empty() { 34.0 } else { 54.0 };
 
         panel_frame().show(ui, |ui| {
@@ -1591,59 +1598,24 @@ impl BrickApp {
             return;
         }
 
-        let clients = self.view.settings.clients.clone();
         // Every folder row stays visible: the Home tab already scrolls as a
         // whole, so a nested scroll box here only hid rows.
+        let mut remove = None;
         panel_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            for (index, client) in clients.iter().enumerate() {
+            for (index, client) in self.view.settings.clients.iter().enumerate() {
                 if index > 0 {
                     ui.separator();
                 }
-                self.draw_install_row(ui, client);
+                if draw_install_row(ui, client) {
+                    remove = Some(client.id.clone());
+                }
             }
         });
-    }
-
-    fn draw_install_row(&mut self, ui: &mut egui::Ui, client: &WowClient) {
-        let compact = ui.available_width() < 500.0;
-        if compact {
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(client.display_label())
-                            .strong()
-                            .color(primary_text()),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if danger_button(ui, "Remove").clicked() {
-                            self.remove_client(&client.id);
-                        }
-                    });
-                });
-                path_label(ui, &client.path);
-            });
-            return;
+        // Asked for once the rows no longer borrow the folders.
+        if let Some(id) = remove {
+            self.remove_client(&id);
         }
-
-        ui.horizontal(|ui| {
-            let detail_width = (ui.available_width() - 100.0).max(180.0);
-            ui.vertical(|ui| {
-                ui.set_width(detail_width);
-                ui.label(
-                    RichText::new(client.display_label())
-                        .strong()
-                        .color(primary_text()),
-                );
-                path_label(ui, &client.path);
-            });
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if danger_button(ui, "Remove").clicked() {
-                    self.remove_client(&client.id);
-                }
-            });
-        });
     }
 
     /// Every addon Brick manages: ART first, then the optional addons by group.
@@ -1719,19 +1691,20 @@ impl BrickApp {
                 }
             });
 
-            if let AuthUiState::Authorized(user) = self.auth_state.clone() {
+            if let AuthUiState::Authorized(user) = &self.auth_state {
                 ui.separator();
-                self.draw_discord_settings_row(ui, &user);
+                let log_out =
+                    settings_account_row(ui, "Discord", Some(&user.display_name), "Log out")
+                        .clicked();
                 ui.separator();
                 self.profile.draw(ui, &user.display_name);
+                // Asked for once the user is no longer borrowed; the profile
+                // rows above do not read it.
+                if log_out {
+                    self.request_sign_out();
+                }
             }
         });
-    }
-
-    fn draw_discord_settings_row(&mut self, ui: &mut egui::Ui, user: &AuthorizedUser) {
-        if settings_account_row(ui, "Discord", Some(&user.display_name), "Log out").clicked() {
-            self.request_sign_out();
-        }
     }
 
     fn draw_logout_confirmation(&mut self, ctx: &egui::Context) {
@@ -2336,6 +2309,50 @@ pub(crate) fn hover_text_with(
         ui.set_max_width(ui.spacing().tooltip_width);
         ui.label(text());
     })
+}
+
+/// One World of Warcraft folder. Returns true when its removal was asked for.
+fn draw_install_row(ui: &mut egui::Ui, client: &WowClient) -> bool {
+    let mut remove = false;
+    let compact = ui.available_width() < 500.0;
+    if compact {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(client.display_label())
+                        .strong()
+                        .color(primary_text()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if danger_button(ui, "Remove").clicked() {
+                        remove = true;
+                    }
+                });
+            });
+            path_label(ui, &client.path);
+        });
+        return remove;
+    }
+
+    ui.horizontal(|ui| {
+        let detail_width = (ui.available_width() - 100.0).max(180.0);
+        ui.vertical(|ui| {
+            ui.set_width(detail_width);
+            ui.label(
+                RichText::new(client.display_label())
+                    .strong()
+                    .color(primary_text()),
+            );
+            path_label(ui, &client.path);
+        });
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if danger_button(ui, "Remove").clicked() {
+                remove = true;
+            }
+        });
+    });
+    remove
 }
 
 fn status_dot(ui: &mut egui::Ui, color: Color32) {
