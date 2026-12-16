@@ -1050,7 +1050,10 @@ mod tests {
     use crate::bookmarks::sample;
 
     fn texts(ctx: &egui::Context, draw: impl FnMut(&mut egui::Ui)) -> Vec<String> {
-        placed(ctx, draw).into_iter().map(|(text, _)| text).collect()
+        placed(ctx, draw)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect()
     }
 
     /// Every text drawn, with where its left edge is.
