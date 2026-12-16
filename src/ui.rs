@@ -2106,7 +2106,7 @@ fn time_until(last: Instant, interval_secs: u64) -> Duration {
     Duration::from_secs(interval_secs).saturating_sub(last.elapsed())
 }
 
-fn configure_style(ctx: &egui::Context) {
+pub(crate) fn configure_style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     ctx.set_visuals(egui::Visuals::dark());
     let mut style = (*ctx.global_style()).clone();

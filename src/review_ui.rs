@@ -3205,9 +3205,12 @@ impl ReviewUi {
         if notes.can_edit {
             ui.horizontal(|ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.note_time)
-                        .hint_text("1:20")
-                        .desired_width(52.0),
+                    crate::stream_widgets::field(
+                        ui,
+                        egui::TextEdit::singleline(&mut self.note_time),
+                    )
+                    .hint_text("1:20")
+                    .desired_width(52.0),
                 );
                 if ui
                     .add_enabled(self.pull_clock.is_some(), egui::Button::new("Now"))
@@ -3220,7 +3223,7 @@ impl ReviewUi {
                 }
             });
             ui.add(
-                egui::TextEdit::singleline(&mut self.note_text)
+                crate::stream_widgets::field(ui, egui::TextEdit::singleline(&mut self.note_text))
                     .hint_text("What to watch for")
                     .char_limit(boss_timeline::MAX_NOTE_TEXT)
                     .desired_width(f32::INFINITY),

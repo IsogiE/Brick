@@ -2136,13 +2136,13 @@ impl CompetitorsUi {
                 ui.label(RichText::new("NOTES").small().strong().color(MUTED));
                 if notes.can_edit {
                     control_row(ui, CONTROL_ROW, |ui| {
-                        let boxed = egui::vec2(0.0, CONTROL_ROW - 2.0);
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.note_time)
-                                .hint_text("1:20")
-                                .desired_width(52.0)
-                                .min_size(boxed)
-                                .vertical_align(egui::Align::Center),
+                            crate::stream_widgets::field(
+                                ui,
+                                egui::TextEdit::singleline(&mut self.note_time),
+                            )
+                            .hint_text("1:20")
+                            .desired_width(52.0),
                         );
                         if ui
                             .add_enabled(self.fight_ms().is_some(), egui::Button::new("Now"))
@@ -2154,12 +2154,13 @@ impl CompetitorsUi {
                         }
                         let add = ui.add_enabled(!saving, egui::Button::new("Add note"));
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.note_text)
-                                .hint_text("Note")
-                                .char_limit(boss_timeline::MAX_NOTE_TEXT)
-                                .desired_width(f32::INFINITY)
-                                .min_size(boxed)
-                                .vertical_align(egui::Align::Center),
+                            crate::stream_widgets::field(
+                                ui,
+                                egui::TextEdit::singleline(&mut self.note_text),
+                            )
+                            .hint_text("Note")
+                            .char_limit(boss_timeline::MAX_NOTE_TEXT)
+                            .desired_width(f32::INFINITY),
                         );
                         if add.clicked() {
                             let added = boss_timeline::parse_clock(&self.note_time)

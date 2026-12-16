@@ -224,7 +224,7 @@ pub fn editor(
             raider(ui, bookmark);
             ui.label(RichText::new(pull_line(bookmark)).small().color(SOFT_TEXT));
             let name = ui.add(
-                egui::TextEdit::singleline(&mut editor.name)
+                crate::stream_widgets::field(ui, egui::TextEdit::singleline(&mut editor.name))
                     .id_salt(("bookmark-name", editor.id))
                     .hint_text("Name (optional)")
                     .char_limit(MAX_NAME)
@@ -237,7 +237,7 @@ pub fn editor(
                 name.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             ui.horizontal(|ui| {
                 let time = ui.add(
-                    egui::TextEdit::singleline(&mut editor.time)
+                    crate::stream_widgets::field(ui, egui::TextEdit::singleline(&mut editor.time))
                         .id_salt(("bookmark-time", editor.id))
                         .hint_text("1:20")
                         .desired_width(52.0)
@@ -312,7 +312,7 @@ pub fn editor(
                         let button = ui.button("Add list");
                         let cancel = ui.button("Cancel");
                         let field = ui.add(
-                            egui::TextEdit::singleline(text)
+                            crate::stream_widgets::field(ui, egui::TextEdit::singleline(text))
                                 .id_salt(("bookmark-new-list", editor.id))
                                 .hint_text("List name")
                                 .char_limit(MAX_LIST_NAME)
@@ -364,7 +364,7 @@ pub fn strip(
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
                 let time = ui.add(
-                    egui::TextEdit::singleline(&mut editor.time)
+                    crate::stream_widgets::field(ui, egui::TextEdit::singleline(&mut editor.time))
                         .id_salt(("bookmark-time", editor.id))
                         .hint_text("1:20")
                         .desired_width(52.0)
@@ -400,11 +400,14 @@ pub fn strip(
                     );
                     let remove = ui.button("Remove").clicked();
                     let name = ui.add(
-                        egui::TextEdit::singleline(&mut editor.name)
-                            .id_salt(("bookmark-name", editor.id))
-                            .hint_text("Name (optional)")
-                            .char_limit(MAX_NAME)
-                            .desired_width(f32::INFINITY),
+                        crate::stream_widgets::field(
+                            ui,
+                            egui::TextEdit::singleline(&mut editor.name),
+                        )
+                        .id_salt(("bookmark-name", editor.id))
+                        .hint_text("Name (optional)")
+                        .char_limit(MAX_NAME)
+                        .desired_width(f32::INFINITY),
                     );
                     if std::mem::take(&mut editor.focus) {
                         name.request_focus();
@@ -659,7 +662,7 @@ impl BookmarksUi {
             );
             cancel = ui.button("Cancel").clicked();
             let field = ui.add(
-                egui::TextEdit::singleline(&mut edit.name)
+                crate::stream_widgets::field(ui, egui::TextEdit::singleline(&mut edit.name))
                     .id_salt(("bookmark-list-name", edit.id))
                     .hint_text("List name")
                     .char_limit(MAX_LIST_NAME)
