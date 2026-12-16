@@ -12,6 +12,7 @@ const PANEL: Color32 = Color32::from_rgb(29, 32, 38);
 const HEADER: Color32 = Color32::from_rgb(35, 39, 47);
 const EDITING: Color32 = Color32::from_rgb(29, 48, 62);
 const SELECTED: Color32 = Color32::from_rgb(62, 32, 36);
+const HOVER: Color32 = Color32::from_rgb(35, 39, 47);
 const SOFT_TEXT: Color32 = Color32::from_rgb(183, 194, 208);
 const ERROR: Color32 = Color32::from_rgb(237, 82, 93);
 const LISTS_WIDTH: f32 = 300.0;
@@ -70,53 +71,96 @@ pub enum RowAction {
     Remove,
 }
 
-/// One bookmark in a narrow list beside a video.
-pub fn row(ui: &mut egui::Ui, bookmark: &Bookmark, selected: bool) -> Option<RowAction> {
+/// The "•••" button of a row, with Edit and Remove behind it.
+fn more(ui: &mut egui::Ui, bookmark: &Bookmark) -> Option<RowAction> {
     let mut action = None;
-    let frame = egui::Frame::new()
-        .fill(if selected { SELECTED } else { Color32::TRANSPARENT })
-        .inner_margin(egui::Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_top(|ui| {
-                ui.add_sized(
-                    egui::vec2(36.0, 18.0),
-                    egui::Label::new(RichText::new(clock(bookmark.at_ms)).strong().color(MARK)),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    if ui.add(egui::Button::new("Remove").small()).clicked() {
-                        action = Some(RowAction::Remove);
-                    }
-                    if ui.add(egui::Button::new("Edit").small()).clicked() {
-                        action = Some(RowAction::Edit);
-                    }
-                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.add(egui::Label::new(RichText::new(bookmark.label()).color(TEXT)).wrap());
-                        raider(ui, bookmark);
-                        ui.label(RichText::new(pull_line(bookmark)).small().color(MUTED));
-                    });
-                });
-            });
+    let button = ui
+        .add(egui::Button::new(RichText::new("•••").strong().color(SOFT_TEXT)).frame_when_inactive(false))
+        .on_hover_text("Edit or remove");
+    egui::Popup::menu(&button)
+        .id(ui.id().with(("bookmark-more", bookmark.id)))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+        .show(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            if ui.button("Edit").clicked() {
+                action = Some(RowAction::Edit);
+            }
+            if ui.button("Remove").clicked() {
+                action = Some(RowAction::Remove);
+            }
         });
-    let response = ui.interact(
-        frame.response.rect,
-        ui.id().with(("bookmark-row", bookmark.id)),
-        egui::Sense::click(),
-    );
-    if action.is_none() && response.clicked() {
-        action = Some(RowAction::Open);
+    action
+}
+
+/// A row that is one click target: anywhere on it opens the bookmark, and
+/// the "•••" button drawn by `contents` sits above it.
+fn clickable_row(
+    ui: &mut egui::Ui,
+    bookmark: &Bookmark,
+    selected: bool,
+    margin: egui::Margin,
+    contents: impl FnOnce(&mut egui::Ui) -> Option<RowAction>,
+) -> Option<RowAction> {
+    let background = ui.painter().add(egui::Shape::Noop);
+    let mut action = None;
+    let response = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .id_salt(("bookmark-row", bookmark.id))
+                .sense(egui::Sense::click()),
+            |ui| {
+                egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    action = contents(ui);
+                });
+            },
+        )
+        .response
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let rect = response.rect;
+    if selected || response.hovered() {
+        ui.painter().set(
+            background,
+            egui::Shape::rect_filled(rect, 0.0, if selected { SELECTED } else { HOVER }),
+        );
     }
     if selected {
-        let rect = frame.response.rect;
         ui.painter().rect_filled(
             egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
             0.0,
             ACCENT,
         );
     }
+    if action.is_none() && response.clicked() {
+        action = Some(RowAction::Open);
+    }
     action
+}
+
+/// One bookmark in a narrow list beside a video.
+pub fn row(ui: &mut egui::Ui, bookmark: &Bookmark, selected: bool) -> Option<RowAction> {
+    clickable_row(ui, bookmark, selected, egui::Margin::symmetric(8, 6), |ui| {
+        let mut action = None;
+        ui.horizontal_top(|ui| {
+            ui.add_sized(
+                egui::vec2(36.0, 18.0),
+                egui::Label::new(RichText::new(clock(bookmark.at_ms)).strong().color(MARK))
+                    .selectable(false),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                action = more(ui, bookmark);
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.style_mut().interaction.selectable_labels = false;
+                    ui.add(egui::Label::new(RichText::new(bookmark.label()).color(TEXT)).wrap());
+                    raider(ui, bookmark);
+                    ui.label(RichText::new(pull_line(bookmark)).small().color(MUTED));
+                });
+            });
+        });
+        action
+    })
 }
 
 /// A bookmark being edited: nothing is saved until Save.
@@ -210,7 +254,8 @@ pub fn editor(
             if std::mem::take(&mut editor.focus) {
                 name.request_focus();
             }
-            let enter = name.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let mut enter =
+                name.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             ui.horizontal(|ui| {
                 let time = ui.add(
                     egui::TextEdit::singleline(&mut editor.time)
@@ -223,6 +268,7 @@ pub fn editor(
                     editor.error = false;
                 }
                 if time.lost_focus() {
+                    enter |= ui.input(|input| input.key_pressed(egui::Key::Enter));
                     if let Some(at) = editor.at_ms().filter(|at| *at <= bookmark.length_ms) {
                         action = Some(EditorAction::Seek(at));
                     }
@@ -244,7 +290,9 @@ pub fn editor(
                     if (save.clicked() || enter) && editor.save(store, bookmark.length_ms) {
                         action = Some(EditorAction::Saved);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button("Cancel").clicked()
+                        || ui.input(|input| input.key_pressed(egui::Key::Escape))
+                    {
                         action = Some(EditorAction::Cancelled);
                     }
                 });
@@ -793,64 +841,49 @@ fn list_row(
 
 /// One bookmark across the Bookmarks page.
 fn wide_row(ui: &mut egui::Ui, bookmark: &Bookmark, lists: &[List]) -> Option<RowAction> {
-    let mut action = None;
-    egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(12, 7))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    egui::vec2(40.0, 18.0),
-                    egui::Label::new(RichText::new(clock(bookmark.at_ms)).strong().color(MARK)),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Remove").clicked() {
-                        action = Some(RowAction::Remove);
-                    }
-                    if ui.button("Edit").clicked() {
-                        action = Some(RowAction::Edit);
-                    }
-                    let watch = egui::Button::new(RichText::new("Watch").color(TEXT))
-                        .fill(EDITING)
-                        .stroke(egui::Stroke::new(1.0_f32, MARK));
-                    if ui.add(watch).clicked() {
-                        action = Some(RowAction::Open);
-                    }
-                    let names: Vec<&str> = lists
-                        .iter()
-                        .filter(|list| bookmark.lists.contains(&list.id))
-                        .map(|list| list.name.as_str())
-                        .collect();
-                    if !names.is_empty() {
-                        ui.add_space(8.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(names.join(", ")).small().color(SOFT_TEXT),
-                            )
+    clickable_row(ui, bookmark, false, egui::Margin::symmetric(12, 7), |ui| {
+        let mut action = None;
+        ui.style_mut().interaction.selectable_labels = false;
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                egui::vec2(40.0, 18.0),
+                egui::Label::new(RichText::new(clock(bookmark.at_ms)).strong().color(MARK)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                action = more(ui, bookmark);
+                let names: Vec<&str> = lists
+                    .iter()
+                    .filter(|list| bookmark.lists.contains(&list.id))
+                    .map(|list| list.name.as_str())
+                    .collect();
+                if !names.is_empty() {
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(names.join(", ")).small().color(SOFT_TEXT))
                             .truncate(),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let half = (ui.available_width() * 0.55).max(120.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(half, 34.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_width(half);
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.add(
-                                    egui::Label::new(RichText::new(bookmark.label()).color(TEXT))
-                                        .truncate(),
-                                );
-                                ui.label(RichText::new(pull_line(bookmark)).small().color(MUTED));
-                            },
-                        );
-                        raider(ui, bookmark);
-                    });
+                    );
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let half = (ui.available_width() * 0.55).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(half, 34.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(half);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.add(
+                                egui::Label::new(RichText::new(bookmark.label()).color(TEXT))
+                                    .truncate(),
+                            );
+                            ui.label(RichText::new(pull_line(bookmark)).small().color(MUTED));
+                        },
+                    );
+                    raider(ui, bookmark);
                 });
             });
         });
-    action
+        action
+    })
 }
 
 #[cfg(test)]
@@ -940,10 +973,70 @@ mod tests {
             "Our guild 1",
             "RWF Guilds 1",
             "2 bookmarks",
-            "Watch",
+            "•••",
         ] {
             assert!(seen.iter().any(|seen| seen == text), "missing {text}: {seen:?}");
         }
+    }
+
+    #[test]
+    fn a_click_anywhere_on_a_row_opens_it_and_the_menu_button_does_not() {
+        let bookmark = sample("Phase 2 transition", 83_000);
+        let ctx = egui::Context::default();
+        // The menu button's glyph is in Brick's fonts.
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        assert!(ctx.fonts_mut(|fonts| fonts.has_glyphs(&egui::FontId::proportional(13.0), "•••")));
+        let more_at = std::cell::Cell::new(egui::Pos2::ZERO);
+        let frame = |events: Vec<egui::Event>| {
+            let mut action = None;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 400.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    action = row(ui, &bookmark, false);
+                });
+            });
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    if text.galley.text() == "•••" {
+                        more_at.set(egui::Rect::from_min_size(text.pos, text.galley.size()).center());
+                    }
+                }
+            }
+            action
+        };
+        let click = |pos| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        frame(vec![]);
+        frame(vec![]);
+        // On the text, not on a button.
+        frame(vec![egui::Event::PointerMoved(egui::pos2(120.0, 30.0))]);
+        assert_eq!(frame(click(egui::pos2(120.0, 30.0))), Some(RowAction::Open));
+        let more_at = more_at.get();
+        assert!(more_at != egui::Pos2::ZERO);
+        frame(vec![egui::Event::PointerMoved(more_at)]);
+        assert_eq!(frame(click(more_at)), None);
     }
 
     #[test]
