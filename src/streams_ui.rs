@@ -323,6 +323,9 @@ impl StreamsUi {
         if self.bookmarks_account.as_ref() != Some(&account) {
             self.bookmarks_account = Some(account);
             self.bookmarks = crate::bookmarks::Store::for_account(user_id, guild_id);
+            // The page's open list and its copy of the book were the last account's.
+            self.bookmarks_page = Default::default();
+            self.bookmark_wanted = None;
             self.competitors.set_bookmarks(self.bookmarks.clone());
             self.review.set_bookmarks(self.bookmarks.clone());
         }
@@ -959,6 +962,12 @@ impl StreamsUi {
 
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         crate::stream_widgets::style(ui);
+        if !self.bookmarks.watched() {
+            // A change that arrives from the server shows without waiting
+            // for the mouse to move.
+            let ctx = ui.ctx().clone();
+            self.bookmarks.on_change(move || ctx.request_repaint());
+        }
         self.finish_recording_review();
         self.player_rect = None;
         if self.review.active() && !self.recordings_open && !self.competitors_open {
@@ -1563,6 +1572,9 @@ impl StreamsUi {
             self.focused = None;
             self.selected = None;
             self.notice = None;
+            // A bookmark still waiting for the VOD list is not opened later,
+            // when the member comes back to that tab on their own.
+            self.bookmark_wanted = None;
             if self.competitors_open {
                 // One video view at a time: the competitor player replaces this one.
                 self.stop_player();

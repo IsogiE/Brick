@@ -869,12 +869,27 @@ impl CompetitorsUi {
             return;
         };
         let crate::bookmarks::Source::Rwf {
-            encounter, pull, ..
-        } = bookmark.source
+            guild,
+            raid,
+            difficulty,
+            encounter,
+            pull,
+            ..
+        } = &bookmark.source
         else {
             self.bookmark_pending = None;
             return;
         };
+        let (encounter, pull) = (*encounter, *pull);
+        if Some(guild) != self.guild.as_ref()
+            || Some(raid) != self.tier.as_ref()
+            || *difficulty != self.difficulty
+        {
+            // The member opened another guild, raid or difficulty while this
+            // one's pulls were read: the bookmark is not played over it.
+            self.bookmark_pending = None;
+            return;
+        }
         let Some(loaded) = self
             .pulls
             .as_ref()
@@ -953,6 +968,8 @@ impl CompetitorsUi {
             },
         };
         let Some(id) = self.bookmarks.change(|book| book.add(bookmark)).flatten() else {
+            // The book is full, or the pull is one the server would not keep.
+            self.notice = self.bookmarks.read(|book| book.refusal().to_owned());
             return;
         };
         self.bookmark_edit = self
@@ -2027,8 +2044,13 @@ impl CompetitorsUi {
                 (((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) * length_ms as f32) as i64
             };
             if response.drag_started() {
+                // Where the mouse went down, not where it had got to by the
+                // time the move counted as a drag.
+                let pressed = ui
+                    .input(|input| input.pointer.press_origin())
+                    .or(response.interact_pointer_pos());
                 self.mark_drag = handle
-                    .zip(response.interact_pointer_pos())
+                    .zip(pressed)
                     .is_some_and(|(x, pos)| (pos.x - x).abs() <= MARK_GRAB);
             }
             if self.mark_drag {

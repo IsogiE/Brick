@@ -1,7 +1,7 @@
 //! Streams › Bookmarks: every bookmark a member saved, in their lists, and
 //! the row and edit form the VOD and RWF Guilds views share with it.
 
-use crate::bookmarks::{clock, Book, Bookmark, List, Store, MAX_LIST_NAME, MAX_NAME};
+use crate::bookmarks::{clock, Book, Bookmark, List, Sent, Store, MAX_LIST_NAME, MAX_NAME};
 use crate::competitors::StreamRole;
 use crate::stream_widgets::{ACCENT, MUTED, TEXT};
 use eframe::egui::{self, Color32, RichText};
@@ -146,6 +146,10 @@ pub struct Editor {
     pub id: u64,
     name: String,
     time: String,
+    /// The bookmark's own time and how the form first showed it. The text
+    /// holds whole seconds, so saving it untouched must not move the time.
+    at_ms: i64,
+    shown: String,
     lists: Vec<u64>,
     new_list: Option<String>,
     error: bool,
@@ -169,6 +173,8 @@ impl Editor {
             id: bookmark.id,
             name: bookmark.name.clone(),
             time: clock(bookmark.at_ms),
+            at_ms: bookmark.at_ms,
+            shown: clock(bookmark.at_ms),
             lists: bookmark.lists.clone(),
             new_list: None,
             error: false,
@@ -178,19 +184,36 @@ impl Editor {
 
     /// The time in the form, when it reads as one.
     pub fn at_ms(&self) -> Option<i64> {
+        if self.time == self.shown {
+            return Some(self.at_ms);
+        }
         crate::boss_timeline::parse_clock(&self.time)
+    }
+
+    /// The form's time when it is inside a pull of `length_ms`. A pull that
+    /// ends partway through a second still takes that second.
+    fn time_in(&self, length_ms: i64) -> Option<i64> {
+        let length = length_ms.max(0);
+        self.at_ms()
+            .filter(|at| *at / 1000 <= length / 1000)
+            .map(|at| at.min(length))
     }
 
     pub fn set_ms(&mut self, at_ms: i64) {
         self.time = clock(at_ms);
+        self.at_ms = at_ms;
+        self.shown.clone_from(&self.time);
         self.error = false;
     }
 
     fn save(&mut self, store: &Store, length_ms: i64) -> bool {
-        let Some(at_ms) = self.at_ms().filter(|at| *at <= length_ms.max(0)) else {
+        let Some(at_ms) = self.time_in(length_ms) else {
             self.error = true;
             return false;
         };
+        // What was saved is the time the text now stands for.
+        self.at_ms = at_ms;
+        self.shown.clone_from(&self.time);
         let (id, name, lists) = (self.id, self.name.clone(), self.lists.clone());
         store.change(|book| {
             book.rename(id, &name);
@@ -248,7 +271,7 @@ pub fn editor(
                 }
                 if time.lost_focus() {
                     enter |= ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    if let Some(at) = editor.at_ms().filter(|at| *at <= bookmark.length_ms) {
+                    if let Some(at) = editor.time_in(bookmark.length_ms) {
                         action = Some(EditorAction::Seek(at));
                     }
                 }
@@ -376,7 +399,7 @@ pub fn strip(
                 let mut enter = false;
                 if time.lost_focus() {
                     enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    if let Some(at) = editor.at_ms().filter(|at| *at <= bookmark.length_ms) {
+                    if let Some(at) = editor.time_in(bookmark.length_ms) {
                         action = Some(EditorAction::Seek(at));
                     }
                 }
@@ -513,6 +536,14 @@ struct ListEdit {
     focus: bool,
 }
 
+/// The book as the page last copied it, and how many bookmarks each list
+/// holds, so neither is worked out again on every frame.
+struct Shown {
+    revision: u64,
+    book: std::rc::Rc<Book>,
+    counts: Vec<usize>,
+}
+
 #[derive(Default)]
 pub struct BookmarksUi {
     /// The list open; `None` shows every bookmark.
@@ -521,6 +552,9 @@ pub struct BookmarksUi {
     editing: Option<Editor>,
     list_edit: Option<ListEdit>,
     confirm_delete: Option<u64>,
+    shown: Option<Shown>,
+    /// How tall a row drew last frame, for the rows scrolled out of view.
+    row_height: Option<f32>,
 }
 
 impl BookmarksUi {
@@ -536,7 +570,21 @@ impl BookmarksUi {
                 .request_repaint_after(std::time::Duration::from_millis(100));
             return None;
         }
-        let book = store.snapshot();
+        if let Some((revision, book)) =
+            store.newer_than(self.shown.as_ref().map(|shown| shown.revision))
+        {
+            let counts = book.lists.iter().map(|list| book.count_in(list.id)).collect();
+            self.shown = Some(Shown {
+                revision,
+                book: std::rc::Rc::new(book),
+                counts,
+            });
+        }
+        let Some(shown) = &self.shown else {
+            return None;
+        };
+        let (book, counts) = (std::rc::Rc::clone(&shown.book), shown.counts.clone());
+        let book = &*book;
         if self
             .list
             .is_some_and(|list| !book.lists.iter().any(|entry| entry.id == list))
@@ -551,7 +599,7 @@ impl BookmarksUi {
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(LISTS_WIDTH);
-                    self.draw_lists(ui, store, &book);
+                    self.draw_lists(ui, store, book, &counts);
                 },
             );
             ui.add_space(8.0);
@@ -561,14 +609,14 @@ impl BookmarksUi {
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(width);
-                    watch = self.draw_bookmarks(ui, store, &book);
+                    watch = self.draw_bookmarks(ui, store, book);
                 },
             );
         });
         watch
     }
 
-    fn draw_lists(&mut self, ui: &mut egui::Ui, store: &Store, book: &Book) {
+    fn draw_lists(&mut self, ui: &mut egui::Ui, store: &Store, book: &Book, counts: &[usize]) {
         egui::Frame::new()
             .fill(PANEL)
             .corner_radius(5.0)
@@ -587,7 +635,7 @@ impl BookmarksUi {
                 {
                     self.list = None;
                 }
-                for list in &book.lists {
+                for (index, list) in book.lists.iter().enumerate() {
                     if self.confirm_delete == Some(list.id) {
                         self.draw_delete(ui, store, list);
                         continue;
@@ -601,7 +649,8 @@ impl BookmarksUi {
                         continue;
                     }
                     let on = self.list == Some(list.id);
-                    match list_row(ui, list.id, &list.name, book.count_in(list.id), on, true) {
+                    let count = counts.get(index).copied().unwrap_or(0);
+                    match list_row(ui, list.id, &list.name, count, on, true) {
                         Some(ListAction::Open) => self.list = Some(list.id),
                         Some(ListAction::Rename) => {
                             self.confirm_delete = None;
@@ -751,6 +800,13 @@ impl BookmarksUi {
             ui.label(RichText::new(title).size(18.0).strong().color(TEXT));
             let shown = in_list.iter().filter(|b| self.from.keeps(b)).count();
             ui.label(RichText::new(counted(shown, "bookmark")).color(MUTED));
+            // Only when a change could not be sent; it is kept on this computer.
+            if store.sent() == Sent::Waiting {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new("Not synced").small().color(MUTED))
+                        .on_hover_text("Saved on this computer. Brick keeps trying.");
+                });
+            }
         });
         ui.add_space(4.0);
         egui::Frame::new()
@@ -797,6 +853,7 @@ impl BookmarksUi {
             }
         }
         let mut watch = None;
+        let mut row_height = None;
         egui::ScrollArea::vertical()
             .id_salt("bookmarks-page")
             .auto_shrink([false, false])
@@ -811,7 +868,21 @@ impl BookmarksUi {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             group_header(ui, boss, rows.len());
                             for bookmark in rows {
-                                match self.editing.as_mut().filter(|form| form.id == bookmark.id) {
+                                let editing =
+                                    self.editing.as_mut().filter(|form| form.id == bookmark.id);
+                                // A row scrolled out of view only keeps its
+                                // place: a long book is not laid out whole.
+                                if let (None, Some(height)) = (&editing, self.row_height) {
+                                    let place = egui::Rect::from_min_size(
+                                        ui.cursor().min,
+                                        egui::vec2(ui.available_width(), height),
+                                    );
+                                    if !ui.is_rect_visible(place) {
+                                        ui.allocate_space(place.size());
+                                        continue;
+                                    }
+                                }
+                                match editing {
                                     Some(form) => {
                                         if let Some(EditorAction::Saved | EditorAction::Cancelled) =
                                             editor(ui, form, bookmark, store, None)
@@ -819,23 +890,32 @@ impl BookmarksUi {
                                             self.editing = None;
                                         }
                                     }
-                                    None => match wide_row(ui, bookmark, &book.lists) {
-                                        Some(RowAction::Open) => watch = Some((*bookmark).clone()),
-                                        Some(RowAction::Edit) => {
-                                            self.editing = Some(Editor::open(bookmark));
+                                    None => {
+                                        let top = ui.cursor().min.y;
+                                        match wide_row(ui, bookmark, &book.lists) {
+                                            Some(RowAction::Open) => {
+                                                watch = Some((*bookmark).clone());
+                                            }
+                                            Some(RowAction::Edit) => {
+                                                self.editing = Some(Editor::open(bookmark));
+                                            }
+                                            Some(RowAction::Remove) => {
+                                                let id = bookmark.id;
+                                                store.change(|book| book.remove(id));
+                                            }
+                                            None => {}
                                         }
-                                        Some(RowAction::Remove) => {
-                                            let id = bookmark.id;
-                                            store.change(|book| book.remove(id));
-                                        }
-                                        None => {}
-                                    },
+                                        row_height = Some(ui.cursor().min.y - top);
+                                    }
                                 }
                             }
                         });
                     ui.add_space(8.0);
                 }
             });
+        if row_height.is_some() {
+            self.row_height = row_height;
+        }
         watch
     }
 }
@@ -1096,6 +1176,70 @@ mod tests {
         assert!(more_at != egui::Pos2::ZERO);
         frame(vec![egui::Event::PointerMoved(more_at)]);
         assert_eq!(frame(click(more_at)), None);
+    }
+
+    #[test]
+    fn saving_a_form_as_it_opened_leaves_the_bookmark_where_it_was() {
+        let store = Store::in_memory();
+        let mut moment = sample("", 83_600);
+        moment.length_ms = 83_700;
+        let id = store
+            .change(|book| book.add(moment).unwrap())
+            .unwrap();
+        let read = || store.read(|book| book.get(id).cloned()).flatten().unwrap();
+        // The form shows whole seconds; the bookmark keeps its exact time.
+        let mut form = Editor::open(&read());
+        assert_eq!(form.time, "1:23");
+        assert!(form.save(&store, 83_700));
+        assert_eq!(read().at_ms, 83_600);
+        // A typed time moves it, and the pull's last second is inside the pull.
+        form.time = "1:20".into();
+        assert!(form.save(&store, 83_700));
+        assert_eq!(read().at_ms, 80_000);
+        form.time = "1:23".into();
+        assert!(form.save(&store, 83_700));
+        assert_eq!(read().at_ms, 83_000);
+        form.time = "1:24".into();
+        assert!(!form.save(&store, 83_700));
+        assert!(form.error);
+        assert_eq!(read().at_ms, 83_000);
+        // "Now" and a dragged mark set the exact moment.
+        form.set_ms(41_250);
+        assert!(form.save(&store, 83_700));
+        assert_eq!(read().at_ms, 41_250);
+    }
+
+    #[test]
+    fn a_long_book_lays_out_only_the_rows_in_view() {
+        let store = Store::in_memory();
+        store.change(|book| {
+            for index in 0..300 {
+                book.add(sample(&format!("Moment {index}"), index * 1000));
+            }
+        });
+        let mut page = BookmarksUi::default();
+        let ctx = egui::Context::default();
+        let names = |seen: &[String]| seen.iter().filter(|text| text.starts_with("Moment ")).count();
+        // The first frame measures a row; from the next one the rest only keep their place.
+        texts(&ctx, |ui| {
+            page.draw(ui, &store);
+        });
+        let seen = texts(&ctx, |ui| {
+            page.draw(ui, &store);
+        });
+        assert!(names(&seen) > 5 && names(&seen) < 40, "{}", names(&seen));
+        assert!(seen.iter().any(|text| text == "300 bookmarks"));
+        // The book is copied when it changes, not on every frame.
+        let copied = page.shown.as_ref().unwrap().revision;
+        texts(&ctx, |ui| {
+            page.draw(ui, &store);
+        });
+        assert_eq!(page.shown.as_ref().unwrap().revision, copied);
+        store.change(|book| book.add(sample("One more", 0)));
+        let seen = texts(&ctx, |ui| {
+            page.draw(ui, &store);
+        });
+        assert!(seen.iter().any(|text| text == "301 bookmarks"));
     }
 
     #[test]

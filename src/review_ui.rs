@@ -262,7 +262,8 @@ struct EventFailure {
     retry_at: Instant,
 }
 
-/// Height kept for the strip of a bookmark that was just made.
+/// Height kept for the strip of a bookmark that was just made, until it has
+/// been drawn once and its own height is known.
 const BOOKMARK_STRIP: f32 = 72.0;
 
 #[derive(Default)]
@@ -437,6 +438,8 @@ pub struct ReviewUi {
     // The member's own bookmarks: the rail's Bookmarks tab and the form open on one.
     bookmarks: crate::bookmarks::Store,
     bookmark_edit: Option<crate::bookmarks_ui::Editor>,
+    /// How tall the strip drew last frame: its lists wrap onto more rows.
+    bookmark_strip_height: Option<f32>,
 }
 
 impl Default for ReviewUi {
@@ -516,6 +519,7 @@ impl Default for ReviewUi {
             pull_clock: None,
             bookmarks: crate::bookmarks::Store::default(),
             bookmark_edit: None,
+            bookmark_strip_height: None,
         }
     }
 }
@@ -910,6 +914,8 @@ impl ReviewUi {
             },
         };
         let Some(id) = self.bookmarks.change(|book| book.add(bookmark)).flatten() else {
+            // The book is full, or the pull is one the server would not keep.
+            self.notice = self.bookmarks.read(|book| book.refusal().to_owned());
             return;
         };
         self.bookmark_edit = self
@@ -2435,8 +2441,13 @@ impl ReviewUi {
         let timeline_height = 30.0 + ui.spacing().item_spacing.y + self.timeline_grid_height();
         // A bookmark that was just made gets a strip between video and timeline.
         let strip_height = if self.bookmark_edit.is_some() && !self.comparing {
-            BOOKMARK_STRIP + 8.0
+            // Never more than the video keeps for itself.
+            self.bookmark_strip_height
+                .unwrap_or(BOOKMARK_STRIP)
+                .min(left.height() * 0.4)
+                + 8.0
         } else {
+            self.bookmark_strip_height = None;
             0.0
         };
         let video = egui::Rect::from_min_max(
@@ -2489,14 +2500,25 @@ impl ReviewUi {
         if strip_height > 0.0 {
             let strip = egui::Rect::from_min_size(
                 egui::pos2(left.left(), video.bottom() + 8.0),
-                egui::vec2(left.width(), BOOKMARK_STRIP),
+                egui::vec2(left.width(), strip_height - 8.0),
             );
-            ui.scope_builder(egui::UiBuilder::new().max_rect(strip), |ui| {
-                ui.set_clip_rect(strip.intersect(ui.clip_rect()));
-                if let Some(command) = self.draw_bookmark_strip(ui) {
-                    action.command = Some(command);
-                }
-            });
+            let drawn = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(strip), |ui| {
+                    ui.set_clip_rect(strip.intersect(ui.clip_rect()));
+                    if let Some(command) = self.draw_bookmark_strip(ui) {
+                        action.command = Some(command);
+                    }
+                    ui.min_rect().height()
+                })
+                .inner;
+            if self.bookmark_edit.is_some()
+                && self
+                    .bookmark_strip_height
+                    .is_none_or(|height| (height - drawn).abs() > 0.5)
+            {
+                self.bookmark_strip_height = Some(drawn);
+                ui.ctx().request_repaint();
+            }
         }
         let timeline = egui::Rect::from_min_max(
             egui::pos2(left.left(), video.bottom() + 8.0 + strip_height),
