@@ -137,32 +137,6 @@ fn clickable_row(
     action
 }
 
-/// One bookmark in a narrow list beside a video.
-pub fn row(ui: &mut egui::Ui, bookmark: &Bookmark, selected: bool) -> Option<RowAction> {
-    clickable_row(ui, bookmark, selected, egui::Margin::symmetric(8, 6), |ui| {
-        let mut action = None;
-        ui.horizontal_top(|ui| {
-            ui.add_sized(
-                egui::vec2(36.0, 18.0),
-                egui::Label::new(RichText::new(clock(bookmark.at_ms)).strong().color(MARK))
-                    .selectable(false),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                action = more(ui, bookmark);
-                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.style_mut().interaction.selectable_labels = false;
-                    ui.add(egui::Label::new(RichText::new(bookmark.label()).color(TEXT)).wrap());
-                    raider(ui, bookmark);
-                    ui.label(RichText::new(pull_line(bookmark)).small().color(MUTED));
-                });
-            });
-        });
-        action
-    })
-}
-
 /// A bookmark being edited: nothing is saved until Save.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Editor {
@@ -180,6 +154,8 @@ pub struct Editor {
 pub enum EditorAction {
     Saved,
     Cancelled,
+    /// The bookmark was deleted from its own form.
+    Removed,
     /// Show this time of the pull, so the member sees what they picked.
     Seek(i64),
 }
@@ -357,81 +333,109 @@ pub fn editor(
     action
 }
 
-/// A list of bookmarks beside a video, with the form in place of the row
-/// being edited. Returns the bookmark to open.
-pub fn rail(
+/// The form of a bookmark that was just made, in one strip under the video.
+/// The bookmark is already saved, so the strip only offers Done and Remove.
+pub fn strip(
     ui: &mut egui::Ui,
+    editor: &mut Editor,
+    bookmark: &Bookmark,
     store: &Store,
-    shown: &[Bookmark],
-    selected: Option<u64>,
-    editing: &mut Option<Editor>,
-    now_ms: impl Fn(&Bookmark) -> Option<i64>,
-    seek: &mut Option<(Bookmark, i64)>,
-) -> Option<Bookmark> {
-    let mut open = None;
-    if shown.is_empty() {
-        egui::Frame::new()
-            .fill(PANEL)
-            .corner_radius(5.0)
-            .inner_margin(egui::Margin::symmetric(12, 16))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("No bookmarks yet.").color(MUTED));
+    now_ms: Option<i64>,
+) -> Option<EditorAction> {
+    let mut action = None;
+    let lists = store.read(|book| book.lists.clone()).unwrap_or_default();
+    let frame = egui::Frame::new()
+        .fill(EDITING)
+        .corner_radius(5.0)
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal(|ui| {
+                let time = ui.add(
+                    egui::TextEdit::singleline(&mut editor.time)
+                        .id_salt(("bookmark-time", editor.id))
+                        .hint_text("1:20")
+                        .desired_width(52.0)
+                        .horizontal_align(egui::Align::Center),
+                );
+                if time.changed() {
+                    editor.error = false;
+                }
+                let mut enter = false;
+                if time.lost_focus() {
+                    enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if let Some(at) = editor.at_ms().filter(|at| *at <= bookmark.length_ms) {
+                        action = Some(EditorAction::Seek(at));
+                    }
+                }
+                if ui
+                    .add_enabled(now_ms.is_some(), egui::Button::new("Now"))
+                    .on_hover_text("Use the time the video is at")
+                    .clicked()
+                {
+                    if let Some(now) = now_ms {
+                        editor.set_ms(now.clamp(0, bookmark.length_ms.max(0)));
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let done = ui.add(
+                        egui::Button::new(
+                            RichText::new("Done").strong().color(Color32::from_rgb(22, 18, 12)),
+                        )
+                        .fill(ACCENT),
+                    );
+                    let remove = ui.button("Remove").clicked();
+                    let name = ui.add(
+                        egui::TextEdit::singleline(&mut editor.name)
+                            .id_salt(("bookmark-name", editor.id))
+                            .hint_text("Name (optional)")
+                            .char_limit(MAX_NAME)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if std::mem::take(&mut editor.focus) {
+                        name.request_focus();
+                    }
+                    enter |=
+                        name.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if remove {
+                        let id = editor.id;
+                        store.change(|book| book.remove(id));
+                        action = Some(EditorAction::Removed);
+                    } else if (done.clicked() || enter) && editor.save(store, bookmark.length_ms) {
+                        action = Some(EditorAction::Saved);
+                    } else if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                        action = Some(EditorAction::Cancelled);
+                    }
                 });
             });
-        return None;
-    }
-    let mut bosses: Vec<&str> = Vec::new();
-    for bookmark in shown {
-        if !bosses.contains(&bookmark.boss.as_str()) {
-            bosses.push(&bookmark.boss);
-        }
-    }
-    egui::ScrollArea::vertical()
-        .id_salt("bookmark-rail")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for boss in bosses {
-                let rows: Vec<&Bookmark> = shown.iter().filter(|b| b.boss == boss).collect();
-                egui::Frame::new()
-                    .fill(PANEL)
-                    .corner_radius(5.0)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        group_header(ui, boss, rows.len());
-                        for bookmark in rows {
-                            match editing.as_mut().filter(|form| form.id == bookmark.id) {
-                                Some(form) => {
-                                    match editor(ui, form, bookmark, store, now_ms(bookmark)) {
-                                        Some(EditorAction::Saved | EditorAction::Cancelled) => {
-                                            *editing = None;
-                                        }
-                                        Some(EditorAction::Seek(at)) => {
-                                            *seek = Some((bookmark.clone(), at));
-                                        }
-                                        None => {}
-                                    }
-                                }
-                                None => match row(ui, bookmark, selected == Some(bookmark.id)) {
-                                    Some(RowAction::Open) => open = Some(bookmark.clone()),
-                                    Some(RowAction::Edit) => {
-                                        *editing = Some(Editor::open(bookmark));
-                                    }
-                                    Some(RowAction::Remove) => {
-                                        let id = bookmark.id;
-                                        store.change(|book| book.remove(id));
-                                    }
-                                    None => {}
-                                },
+            if editor.error || !lists.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    if editor.error {
+                        ui.label(RichText::new("Enter a time like 1:20.").small().color(ERROR));
+                    }
+                    if !lists.is_empty() {
+                        ui.label(RichText::new("In lists").small().color(SOFT_TEXT));
+                    }
+                    for list in &lists {
+                        let mut on = editor.lists.contains(&list.id);
+                        if ui.checkbox(&mut on, &list.name).changed() {
+                            editor.lists.retain(|id| *id != list.id);
+                            if on {
+                                editor.lists.push(list.id);
                             }
                         }
-                    });
-                ui.add_space(8.0);
+                    }
+                });
             }
         });
-    open
+    let rect = frame.response.rect;
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+        0.0,
+        MARK,
+    );
+    action
 }
 
 fn group_header(ui: &mut egui::Ui, boss: &str, count: usize) {
@@ -552,7 +556,7 @@ impl BookmarksUi {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new("LISTS").small().strong().color(MUTED));
-                if list_row(ui, "All bookmarks", book.bookmarks.len(), self.list.is_none(), false)
+                if list_row(ui, 0, "All bookmarks", book.bookmarks.len(), self.list.is_none(), false)
                     == Some(ListAction::Open)
                 {
                     self.list = None;
@@ -571,7 +575,7 @@ impl BookmarksUi {
                         continue;
                     }
                     let on = self.list == Some(list.id);
-                    match list_row(ui, &list.name, book.count_in(list.id), on, true) {
+                    match list_row(ui, list.id, &list.name, book.count_in(list.id), on, true) {
                         Some(ListAction::Open) => self.list = Some(list.id),
                         Some(ListAction::Rename) => {
                             self.confirm_delete = None;
@@ -803,10 +807,11 @@ enum ListAction {
     Delete,
 }
 
-/// A list in the side column. Every list the member made carries its own
-/// Rename and Delete.
+/// A list in the side column. Every list the member made has Rename and
+/// Delete behind its "•••" button.
 fn list_row(
     ui: &mut egui::Ui,
+    id: u64,
     name: &str,
     count: usize,
     selected: bool,
@@ -822,12 +827,24 @@ fn list_row(
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
     if editable {
-        if inner.add(egui::Button::new("Delete").small()).clicked() {
-            action = Some(ListAction::Delete);
-        }
-        if inner.add(egui::Button::new("Rename").small()).clicked() {
-            action = Some(ListAction::Rename);
-        }
+        let button = inner
+            .add(
+                egui::Button::new(RichText::new("•••").strong().color(SOFT_TEXT))
+                    .frame_when_inactive(false),
+            )
+            .on_hover_text("Rename or delete");
+        egui::Popup::menu(&button)
+            .id(inner.id().with(("list-more", id)))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+            .show(|ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                if ui.button("Rename").clicked() {
+                    action = Some(ListAction::Rename);
+                }
+                if ui.button("Delete").clicked() {
+                    action = Some(ListAction::Delete);
+                }
+            });
     }
     inner.label(RichText::new(count.to_string()).color(MUTED));
     inner.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -961,8 +978,6 @@ mod tests {
             "All bookmarks",
             "Ula'tek phase 3",
             "+ New list",
-            "Rename",
-            "Delete",
             "Phase 2 transition",
             "Pull 296 at 0:00",
             "Guild stream",
@@ -992,14 +1007,14 @@ mod tests {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(320.0, 400.0),
+                    egui::vec2(900.0, 400.0),
                 )),
                 events,
                 ..Default::default()
             };
             let output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show_inside(ui, |ui| {
-                    action = row(ui, &bookmark, false);
+                    action = wide_row(ui, &bookmark, &[]);
                 });
             });
             for clipped in &output.shapes {
@@ -1037,6 +1052,22 @@ mod tests {
         assert!(more_at != egui::Pos2::ZERO);
         frame(vec![egui::Event::PointerMoved(more_at)]);
         assert_eq!(frame(click(more_at)), None);
+    }
+
+    #[test]
+    fn the_strip_of_a_new_bookmark_offers_done_and_remove() {
+        let (store, _, id) = store();
+        let bookmark = store.read(|book| book.get(id).cloned()).flatten().unwrap();
+        let mut form = Editor::open(&bookmark);
+        let ctx = egui::Context::default();
+        let seen = texts(&ctx, |ui| {
+            assert_eq!(strip(ui, &mut form, &bookmark, &store, Some(5_000)), None);
+        });
+        for text in ["Now", "Remove", "Done", "In lists", "Ula'tek phase 3"] {
+            assert!(seen.iter().any(|seen| seen == text), "missing {text}: {seen:?}");
+        }
+        // The bookmark was saved when it was made, so nothing offers Cancel.
+        assert!(!seen.iter().any(|seen| seen == "Cancel" || seen == "Save"));
     }
 
     #[test]

@@ -1063,9 +1063,6 @@ impl StreamsUi {
                     self.player_rect = action.rect;
                     self.player_error = None;
                 }
-                if let Some(bookmark) = action.bookmark.clone() {
-                    self.watch_bookmark(ui.ctx(), &bookmark);
-                }
                 if let Some(command) = action.command {
                     if let Some(comparison) = &mut self.comparison {
                         comparison.command(command, &self.review);
@@ -1518,15 +1515,6 @@ impl StreamsUi {
             self.competitors_open,
             self.bookmarks_open,
         );
-        let count = self
-            .bookmarks
-            .read(|book| book.bookmarks.len())
-            .unwrap_or(0);
-        let label = if count == 0 {
-            "Bookmarks".to_string()
-        } else {
-            format!("Bookmarks {count}")
-        };
         let mut next = current;
         let first = |ui: &mut egui::Ui, next: &mut (bool, bool, bool)| {
             use crate::stream_widgets::tab;
@@ -1541,7 +1529,7 @@ impl StreamsUi {
             }
         };
         let last = |ui: &mut egui::Ui, next: &mut (bool, bool, bool)| {
-            if crate::stream_widgets::tab(ui, &label, current.2, 124.0).clicked() {
+            if crate::stream_widgets::tab(ui, "Bookmarks", current.2, 124.0).clicked() {
                 *next = (false, false, true);
             }
         };
