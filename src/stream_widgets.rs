@@ -191,6 +191,27 @@ pub fn field<'t>(ui: &egui::Ui, edit: egui::TextEdit<'t>) -> egui::TextEdit<'t> 
         .vertical_align(egui::Align::Center)
 }
 
+/// A row as tall as its buttons from the start. A plain `ui.horizontal` row
+/// starts one line of text tall and only grows when a button is added, so
+/// text added before the button would sit above the button's middle.
+pub fn row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    row_of(ui, button_height(ui), add)
+}
+
+/// `row` for a row whose tallest control is `height` tall.
+pub fn row_of<R>(ui: &mut egui::Ui, height: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope(|ui| {
+        let before = std::mem::replace(&mut ui.spacing_mut().interact_size.y, height);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = before;
+            ui.set_min_height(height);
+            add(ui)
+        })
+        .inner
+    })
+    .inner
+}
+
 pub fn tab(ui: &mut egui::Ui, label: &str, selected: bool, width: f32) -> egui::Response {
     button(
         ui,
@@ -619,6 +640,30 @@ mod tests {
             assert!(
                 (field.center().y - button.center().y).abs() <= 0.5,
                 "{field:?} {button:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_before_a_button_is_level_with_it() {
+        let ctx = eframe::egui::Context::default();
+        crate::ui::configure_style(&ctx);
+        let mut rects = Vec::new();
+        for _ in 0..3 {
+            rects.clear();
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                super::row(ui, |ui| {
+                    rects.push(ui.label("World of Warcraft").rect);
+                    rects.push(ui.checkbox(&mut true, "Show").rect);
+                    rects.push(ui.button("Add Folder").rect);
+                });
+            });
+        }
+        let button = rects[2];
+        for before in [rects[0], rects[1]] {
+            assert!(
+                (before.center().y - button.center().y).abs() <= 0.5,
+                "{before:?} {button:?}"
             );
         }
     }

@@ -2549,11 +2549,10 @@ impl ReviewUi {
                 ui.add_space(8.0);
                 if self.show_pulls {
                     egui::CollapsingHeader::new("Find a log").show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.report_input)
-                                .hint_text("Report link or code")
-                                .desired_width(ui.available_width()),
-                        );
+                        let edit = egui::TextEdit::singleline(&mut self.report_input)
+                            .hint_text("Report link or code")
+                            .desired_width(ui.available_width());
+                        ui.add(crate::stream_widgets::field(ui, edit));
                         if ui
                             .add_enabled(self.work.is_none(), egui::Button::new("Load report"))
                             .clicked()
@@ -3706,9 +3705,10 @@ impl ReviewUi {
                 }
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut editor.search)
+                        let edit = egui::TextEdit::singleline(&mut editor.search)
                             .hint_text("Search spells…").char_limit(80)
-                            .desired_width((ui.available_width() - 105.0).max(80.0)));
+                            .desired_width((ui.available_width() - 105.0).max(80.0));
+                        ui.add(crate::stream_widgets::field(ui, edit));
                         let advanced = ui.scope(|ui| {
                             // Egui's default hover expansion changes the painted frame.
                             // Keep this compact search-row control the same size in every state.
@@ -3725,8 +3725,9 @@ impl ReviewUi {
                     if editor.advanced {
                         ui.small("Advanced: add a spell ID, change its category or include buff applications.");
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut editor.new_id)
-                                .hint_text("Warcraft Logs spell ID").char_limit(7).desired_width(190.0));
+                            let edit = egui::TextEdit::singleline(&mut editor.new_id)
+                                .hint_text("Warcraft Logs spell ID").char_limit(7).desired_width(190.0);
+                            ui.add(crate::stream_widgets::field(ui, edit));
                             if ui.button("Add spell").clicked() {
                                 match defensives::Preferences::parse_id(&editor.new_id) {
                                     Ok(id) => {
@@ -3890,11 +3891,10 @@ impl ReviewUi {
         if self.notes_tab {
             return self.draw_notes_panel(ui);
         }
-        ui.add(
-            egui::TextEdit::singleline(&mut self.search)
-                .hint_text("Find a player or spell")
-                .desired_width(f32::INFINITY),
-        );
+        let edit = egui::TextEdit::singleline(&mut self.search)
+            .hint_text("Find a player or spell")
+            .desired_width(f32::INFINITY);
+        ui.add(crate::stream_widgets::field(ui, edit));
         if self.kind == EventKind::Deaths {
             ui.horizontal(|ui| {
                 ui.label(
@@ -3919,7 +3919,7 @@ impl ReviewUi {
             });
         } else if self.kind == EventKind::Boss {
             let logged = &view.logged;
-            ui.horizontal(|ui| {
+            crate::stream_widgets::row(ui, |ui| {
                 let mut shown = !hide_row;
                 if ui.checkbox(&mut shown, "Show in timeline").changed() {
                     self.picks().hide_row = !shown;

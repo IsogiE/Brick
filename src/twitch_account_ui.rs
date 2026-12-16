@@ -229,7 +229,7 @@ impl TwitchUi {
             }
         });
         if self.busy() && self.foreground {
-            ui.horizontal(|ui| {
+            crate::stream_widgets::row(ui, |ui| {
                 // The worker wakes egui when it ends, so the wait needs no
                 // animation and no frames of its own.
                 let size = ui.spacing().interact_size.y;

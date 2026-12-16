@@ -851,7 +851,7 @@ impl StreamsUi {
             )
             .show(ctx, |ui| {
                 ui.set_width(470.0_f32.min((ctx.content_rect().width() - 72.0).max(280.0)));
-                ui.horizontal(|ui| {
+                crate::stream_widgets::row(ui, |ui| {
                     ui.heading("Player sign-in");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         done |= ui.button("×").on_hover_text("Close").clicked();
@@ -1779,7 +1779,7 @@ impl StreamsUi {
             )
             .show(ctx, |ui| {
                 ui.set_width(470.0_f32.min((ctx.content_rect().width() - 72.0).max(280.0)));
-                ui.horizontal(|ui| {
+                crate::stream_widgets::row(ui, |ui| {
                     ui.heading("Your streams");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         done |= ui.button("×").on_hover_text("Close").clicked();
@@ -2032,13 +2032,11 @@ impl StreamsUi {
         } else {
             "https://youtube.com/live/your-video-id"
         };
-        ui.add_enabled(
-            enabled,
-            egui::TextEdit::singleline(&mut self.drafts[index])
-                .hint_text(hint)
-                .desired_width(f32::INFINITY)
-                .char_limit(512),
-        );
+        let edit = egui::TextEdit::singleline(&mut self.drafts[index])
+            .hint_text(hint)
+            .desired_width(f32::INFINITY)
+            .char_limit(512);
+        ui.add_enabled(enabled, crate::stream_widgets::field(ui, edit));
         let ended = own.is_some_and(|stream| stream.broadcast_state.as_deref() == Some("ended"));
         let label = if twitch {
             "Save channel"

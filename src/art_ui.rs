@@ -356,6 +356,8 @@ fn checks(
     checks
 }
 
+const SEGMENT_HEIGHT: f32 = 30.0;
+
 fn segment(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
     ui.add(
         egui::Button::new(RichText::new(text).size(12.0).color(primary_text()))
@@ -373,7 +375,7 @@ fn segment(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
                     Color32::from_rgb(47, 52, 61)
                 },
             ))
-            .min_size(egui::vec2(0.0, 30.0)),
+            .min_size(egui::vec2(0.0, SEGMENT_HEIGHT)),
     )
 }
 
@@ -473,16 +475,21 @@ pub(crate) fn draw(
     let mut copied_at = state.copied;
     let mut groups_ui = |ui: &mut egui::Ui| {
         section(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                heading(ui, "Groups");
-                ui.add_space(4.0);
-                for (index, boss) in bosses.iter().enumerate() {
-                    if segment(ui, boss.name, index == state.boss).clicked() {
-                        state.boss = index;
-                        state.selected = None;
+            ui.scope(|ui| {
+                // As tall as the boss buttons from the start, so the heading
+                // before them is level with them.
+                ui.spacing_mut().interact_size.y = SEGMENT_HEIGHT;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    heading(ui, "Groups");
+                    ui.add_space(4.0);
+                    for (index, boss) in bosses.iter().enumerate() {
+                        if segment(ui, boss.name, index == state.boss).clicked() {
+                            state.boss = index;
+                            state.selected = None;
+                        }
                     }
-                }
+                });
             });
             let Some(boss) = boss else {
                 ui.label(RichText::new("No bosses").color(muted_text()));
@@ -572,7 +579,7 @@ pub(crate) fn draw(
                     );
                 }
             }
-            ui.horizontal(|ui| {
+            crate::stream_widgets::row_of(ui, CONTROL_HEIGHT, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
                 ui.label(
                     RichText::new(format!("{filled} in groups"))

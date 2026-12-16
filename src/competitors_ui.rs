@@ -2507,7 +2507,7 @@ impl CompetitorsUi {
             ui.label(RichText::new("Paste the guild's Raider.IO link").color(TEXT_SOFT));
             control_row(ui, CONTROL_ROW, |ui| {
                 let link = ui.add(
-                    egui::TextEdit::singleline(&mut self.guild_link)
+                    field(ui, egui::TextEdit::singleline(&mut self.guild_link))
                         .hint_text("https://raider.io/guilds/us/illidan/Liquid")
                         .desired_width(ui.available_width() - 220.0),
                 );

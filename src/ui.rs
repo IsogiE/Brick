@@ -1470,6 +1470,8 @@ impl BrickApp {
 
         let response = ui
             .add_enabled_ui(!busy, |ui| {
+                // As tall as the version chip beside it.
+                ui.spacing_mut().button_padding.y = 5.0;
                 ui.add_sized(
                     egui::vec2(button_width, 26.0),
                     compact_update_button(button_text, available),
@@ -1561,7 +1563,7 @@ impl BrickApp {
     }
 
     fn draw_installs_contents(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        crate::stream_widgets::row(ui, |ui| {
             section_title(ui, "World of Warcraft");
             if !self.view.settings.clients.is_empty() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2319,7 +2321,7 @@ fn draw_install_row(ui: &mut egui::Ui, client: &WowClient) -> bool {
     let compact = ui.available_width() < 500.0;
     if compact {
         ui.vertical(|ui| {
-            ui.horizontal(|ui| {
+            crate::stream_widgets::row(ui, |ui| {
                 ui.label(
                     RichText::new(client.display_label())
                         .strong()
