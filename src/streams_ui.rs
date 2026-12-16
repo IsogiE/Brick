@@ -71,6 +71,7 @@ pub struct StreamsUi {
     bookmarks_open: bool,
     bookmarks_page: crate::bookmarks_ui::BookmarksUi,
     bookmarks: crate::bookmarks::Store,
+    bookmarks_account: Option<(String, String)>,
     /// A bookmark on a guild VOD, waiting for the VOD list to open it from.
     bookmark_wanted: Option<crate::bookmarks::Bookmark>,
     recordings: Option<Rc<Vec<Vod>>>,
@@ -137,6 +138,7 @@ impl Default for StreamsUi {
             bookmarks_open: false,
             bookmarks_page: Default::default(),
             bookmarks: Default::default(),
+            bookmarks_account: None,
             bookmark_wanted: None,
             recordings: None,
             recordings_library: crate::recordings_ui::Library::default(),
@@ -311,7 +313,16 @@ impl StreamsUi {
             self.provider_user_id = Some(user_id.to_owned());
             self.provider_sessions =
                 Rc::new(crate::stream_player::ProviderSessions::for_account(user_id));
-            self.bookmarks = crate::bookmarks::Store::for_account(user_id);
+        }
+    }
+
+    /// A member's bookmarks belong to their account in one guild, where
+    /// that guild's server keeps them.
+    pub(crate) fn bind_bookmarks(&mut self, user_id: &str, guild_id: &str) {
+        let account = (user_id.to_owned(), guild_id.to_owned());
+        if self.bookmarks_account.as_ref() != Some(&account) {
+            self.bookmarks_account = Some(account);
+            self.bookmarks = crate::bookmarks::Store::for_account(user_id, guild_id);
             self.competitors.set_bookmarks(self.bookmarks.clone());
             self.review.set_bookmarks(self.bookmarks.clone());
         }
@@ -327,13 +338,15 @@ impl StreamsUi {
     pub(crate) fn clear_for_guild_switch(&mut self) {
         let sessions = self.provider_sessions.clone();
         let user_id = self.provider_user_id.clone();
-        // A member's bookmarks are their own, whichever guild is open.
+        // Kept until `bind_bookmarks` names the next account and guild.
         let bookmarks = self.bookmarks.clone();
+        let bookmarks_account = self.bookmarks_account.clone();
         self.stop_player();
         *self = Self {
             provider_sessions: sessions,
             provider_user_id: user_id,
             bookmarks: bookmarks.clone(),
+            bookmarks_account,
             ..Self::default()
         };
         self.competitors.set_bookmarks(bookmarks.clone());
@@ -1559,6 +1572,10 @@ impl StreamsUi {
             }
             if self.recordings_open {
                 self.start(ui.ctx(), Action::Recordings);
+            }
+            if self.bookmarks_open {
+                // Picks up what the member's other computers changed.
+                self.bookmarks.sync();
             }
         }
     }

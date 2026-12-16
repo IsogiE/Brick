@@ -207,6 +207,7 @@ impl BrickApp {
 
         if let AuthUiState::Authorized(user) = &app.auth_state {
             app.streams.bind_provider_account(&user.user_id);
+            app.streams.bind_bookmarks(&user.user_id, &user.guild_id);
         }
         if matches!(app.auth_state, AuthUiState::Refreshing) {
             app.start_auth_refresh();
@@ -520,6 +521,7 @@ impl BrickApp {
             }
         }
         self.streams.bind_provider_account(&next.user_id);
+        self.streams.bind_bookmarks(&next.user_id, &next.guild_id);
         crate::guild::activate(&next.guild_id, &next.user_id);
     }
 
