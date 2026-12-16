@@ -411,9 +411,7 @@ mod tests {
     #[test]
     fn a_bookmark_keeps_its_time_inside_the_pull_and_a_short_name() {
         let mut book = Book::default();
-        let id = book
-            .add(sample(&"x".repeat(200), 999_000))
-            .unwrap();
+        let id = book.add(sample(&"x".repeat(200), 999_000)).unwrap();
         let saved = book.get(id).unwrap();
         assert_eq!(saved.at_ms, 412_000);
         assert_eq!(saved.name.chars().count(), MAX_NAME);
@@ -422,7 +420,10 @@ mod tests {
         book.set_time(id, 134_000);
         book.rename(id, "  Phase 2   transition ");
         let saved = book.get(id).unwrap();
-        assert_eq!((saved.at_ms, saved.name.as_str()), (134_000, "Phase 2 transition"));
+        assert_eq!(
+            (saved.at_ms, saved.name.as_str()),
+            (134_000, "Phase 2 transition")
+        );
     }
 
     #[test]

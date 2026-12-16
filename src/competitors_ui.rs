@@ -1988,16 +1988,17 @@ impl CompetitorsUi {
             // shows where the form's time is and can be dragged.
             let mut handle = None;
             for (id, saved_ms) in &marks {
-                let editing = self
-                    .bookmark_edit
-                    .as_ref()
-                    .filter(|form| form.id == *id);
+                let editing = self.bookmark_edit.as_ref().filter(|form| form.id == *id);
                 let ms = editing
                     .and_then(|form| form.at_ms())
                     .unwrap_or(*saved_ms)
                     .clamp(0, length_ms);
                 let x = at(ms);
-                let (half, top) = if editing.is_some() { (5.0, 9.0) } else { (3.5, 7.0) };
+                let (half, top) = if editing.is_some() {
+                    (5.0, 9.0)
+                } else {
+                    (3.5, 7.0)
+                };
                 let tip = egui::pos2(x, track.top() - 1.0);
                 painter.add(egui::Shape::convex_polygon(
                     vec![
@@ -3402,16 +3403,27 @@ mod tests {
     #[test]
     fn a_bookmark_saves_the_stream_pull_and_time_and_opens_its_form() {
         let mut ui = opened();
-        let (index, pull) = ui.selected_pull().map(|(i, pull)| (i, pull.clone())).unwrap();
+        let (index, pull) = ui
+            .selected_pull()
+            .map(|(i, pull)| (i, pull.clone()))
+            .unwrap();
         ui.add_bookmark(index, &pull, "Ula'tek");
         let book = ui.bookmarks.snapshot();
         let saved = &book.bookmarks[0];
         // No video is playing in a test, so the bookmark is the pull's start.
         assert_eq!(
-            (saved.at_ms, saved.pull_number, saved.raider.as_str(), saved.boss.as_str()),
+            (
+                saved.at_ms,
+                saved.pull_number,
+                saved.raider.as_str(),
+                saved.boss.as_str()
+            ),
             (0, 3, "Guild stream", "Ula'tek")
         );
-        assert_eq!((saved.result.as_str(), saved.length_ms), ("81% P1", 137_000));
+        assert_eq!(
+            (saved.result.as_str(), saved.length_ms),
+            ("81% P1", 137_000)
+        );
         assert_eq!(
             saved.source,
             crate::bookmarks::Source::Rwf {
@@ -3423,11 +3435,17 @@ mod tests {
                 pov: "Guild stream".into(),
             }
         );
-        assert_eq!(ui.bookmark_edit.as_ref().map(|form| form.id), Some(saved.id));
+        assert_eq!(
+            ui.bookmark_edit.as_ref().map(|form| form.id),
+            Some(saved.id)
+        );
         assert!(ui.on_open_pull(saved));
         // A pull without video has nothing to bookmark.
         ui.select(0, true);
-        let (index, pull) = ui.selected_pull().map(|(i, pull)| (i, pull.clone())).unwrap();
+        let (index, pull) = ui
+            .selected_pull()
+            .map(|(i, pull)| (i, pull.clone()))
+            .unwrap();
         ui.add_bookmark(index, &pull, "Ula'tek");
         assert_eq!(ui.bookmarks.snapshot().bookmarks.len(), 1);
     }
@@ -3435,7 +3453,10 @@ mod tests {
     #[test]
     fn a_bookmark_opens_its_pull_and_stream_at_its_time() {
         let mut ui = opened();
-        let (index, pull) = ui.selected_pull().map(|(i, pull)| (i, pull.clone())).unwrap();
+        let (index, pull) = ui
+            .selected_pull()
+            .map(|(i, pull)| (i, pull.clone()))
+            .unwrap();
         ui.add_bookmark(index, &pull, "Ula'tek");
         let id = ui.bookmarks.snapshot().bookmarks[0].id;
         ui.bookmarks.change(|book| book.set_time(id, 80_000));
@@ -3445,7 +3466,10 @@ mod tests {
         ui.open_boss_default();
         ui.open_bookmark(&saved);
         assert_eq!((ui.boss, ui.pull), (Some(3492), Some(4)));
-        assert_eq!(ui.target.as_ref().map(|target| target.seconds), Some(2774.0));
+        assert_eq!(
+            ui.target.as_ref().map(|target| target.seconds),
+            Some(2774.0)
+        );
         assert!(ui.bookmark_pending.is_none());
         // From another guild's pulls: it waits for its own guild's to load.
         ui.guild = Some("echo".into());
@@ -3459,14 +3483,20 @@ mod tests {
         let key = ui.pulls_key().unwrap();
         ui.adopt_pulls(key, Rc::new(pulls().into()));
         assert_eq!(ui.pull, Some(4));
-        assert_eq!(ui.target.as_ref().map(|target| target.seconds), Some(2774.0));
+        assert_eq!(
+            ui.target.as_ref().map(|target| target.seconds),
+            Some(2774.0)
+        );
         // A pull that is gone says so.
         let mut gone = saved.clone();
         if let crate::bookmarks::Source::Rwf { pull, .. } = &mut gone.source {
             *pull = 99;
         }
         ui.open_bookmark(&gone);
-        assert_eq!(ui.notice.as_deref(), Some("That pull is no longer in the list."));
+        assert_eq!(
+            ui.notice.as_deref(),
+            Some("That pull is no longer in the list.")
+        );
     }
 
     #[test]

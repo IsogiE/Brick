@@ -927,7 +927,9 @@ impl ReviewUi {
             self.bookmark_edit = None;
             return None;
         };
-        let now = self.pull_clock.map(|seconds| (seconds * 1000.0).round() as i64);
+        let now = self
+            .pull_clock
+            .map(|seconds| (seconds * 1000.0).round() as i64);
         let store = self.bookmarks.clone();
         let form = self.bookmark_edit.as_mut()?;
         match crate::bookmarks_ui::strip(ui, form, &bookmark, &store, now) {
@@ -3100,7 +3102,11 @@ impl ReviewUi {
                     egui::Sense::click()
                 },
             );
-            let half = if editing || marker.hovered() { 6.0 } else { 4.5 };
+            let half = if editing || marker.hovered() {
+                6.0
+            } else {
+                4.5
+            };
             painter.add(egui::Shape::convex_polygon(
                 vec![
                     egui::pos2(x - half, grid.top() - 10.0),

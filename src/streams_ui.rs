@@ -2972,7 +2972,10 @@ mod tests {
         ui.bookmark_wanted = Some(bookmark);
         ui.open_wanted_bookmark(&[recording("111", "2")]);
         assert!(ui.selected.is_none());
-        assert_eq!(ui.notice.as_deref(), Some("This VOD is no longer in Brick."));
+        assert_eq!(
+            ui.notice.as_deref(),
+            Some("This VOD is no longer in Brick.")
+        );
     }
 
     #[test]

@@ -75,7 +75,10 @@ pub enum RowAction {
 fn more(ui: &mut egui::Ui, bookmark: &Bookmark) -> Option<RowAction> {
     let mut action = None;
     let button = ui
-        .add(egui::Button::new(RichText::new("•••").strong().color(SOFT_TEXT)).frame_when_inactive(false))
+        .add(
+            egui::Button::new(RichText::new("•••").strong().color(SOFT_TEXT))
+                .frame_when_inactive(false),
+        )
         .on_hover_text("Edit or remove");
     egui::Popup::menu(&button)
         .id(ui.id().with(("bookmark-more", bookmark.id)))
@@ -260,8 +263,12 @@ pub fn editor(
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let save = ui.add(
-                        egui::Button::new(RichText::new("Save").strong().color(Color32::from_rgb(22, 18, 12)))
-                            .fill(ACCENT),
+                        egui::Button::new(
+                            RichText::new("Save")
+                                .strong()
+                                .color(Color32::from_rgb(22, 18, 12)),
+                        )
+                        .fill(ACCENT),
                     );
                     if (save.clicked() || enter) && editor.save(store, bookmark.length_ms) {
                         action = Some(EditorAction::Saved);
@@ -274,7 +281,11 @@ pub fn editor(
                 });
             });
             if editor.error {
-                ui.label(RichText::new("Enter a time like 1:20.").small().color(ERROR));
+                ui.label(
+                    RichText::new("Enter a time like 1:20.")
+                        .small()
+                        .color(ERROR),
+                );
             }
             if !lists.is_empty() {
                 ui.label(RichText::new("In lists").small().color(SOFT_TEXT));
@@ -381,7 +392,9 @@ pub fn strip(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let done = ui.add(
                         egui::Button::new(
-                            RichText::new("Done").strong().color(Color32::from_rgb(22, 18, 12)),
+                            RichText::new("Done")
+                                .strong()
+                                .color(Color32::from_rgb(22, 18, 12)),
                         )
                         .fill(ACCENT),
                     );
@@ -412,7 +425,11 @@ pub fn strip(
             if editor.error || !lists.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     if editor.error {
-                        ui.label(RichText::new("Enter a time like 1:20.").small().color(ERROR));
+                        ui.label(
+                            RichText::new("Enter a time like 1:20.")
+                                .small()
+                                .color(ERROR),
+                        );
                     }
                     if !lists.is_empty() {
                         ui.label(RichText::new("In lists").small().color(SOFT_TEXT));
@@ -556,8 +573,14 @@ impl BookmarksUi {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new("LISTS").small().strong().color(MUTED));
-                if list_row(ui, 0, "All bookmarks", book.bookmarks.len(), self.list.is_none(), false)
-                    == Some(ListAction::Open)
+                if list_row(
+                    ui,
+                    0,
+                    "All bookmarks",
+                    book.bookmarks.len(),
+                    self.list.is_none(),
+                    false,
+                ) == Some(ListAction::Open)
                 {
                     self.list = None;
                 }
@@ -592,7 +615,11 @@ impl BookmarksUi {
                         None => {}
                     }
                 }
-                if self.list_edit.as_ref().is_some_and(|edit| edit.id.is_none()) {
+                if self
+                    .list_edit
+                    .as_ref()
+                    .is_some_and(|edit| edit.id.is_none())
+                {
                     self.draw_list_edit(ui, store);
                 } else {
                     ui.add_space(4.0);
@@ -623,8 +650,12 @@ impl BookmarksUi {
         ui.horizontal(|ui| {
             ui.spacing_mut().interact_size.y = 28.0;
             let save = ui.add(
-                egui::Button::new(RichText::new("Save").strong().color(Color32::from_rgb(22, 18, 12)))
-                    .fill(ACCENT),
+                egui::Button::new(
+                    RichText::new("Save")
+                        .strong()
+                        .color(Color32::from_rgb(22, 18, 12)),
+                )
+                .fill(ACCENT),
             );
             cancel = ui.button("Cancel").clicked();
             let field = ui.add(
@@ -678,7 +709,9 @@ impl BookmarksUi {
                 );
                 ui.horizontal(|ui| {
                     let delete = egui::Button::new(
-                        RichText::new("Delete list").strong().color(Color32::from_rgb(22, 18, 12)),
+                        RichText::new("Delete list")
+                            .strong()
+                            .color(Color32::from_rgb(22, 18, 12)),
                     )
                     .fill(ERROR);
                     if ui.add(delete).clicked() {
@@ -696,7 +729,12 @@ impl BookmarksUi {
             });
     }
 
-    fn draw_bookmarks(&mut self, ui: &mut egui::Ui, store: &Store, book: &Book) -> Option<Bookmark> {
+    fn draw_bookmarks(
+        &mut self,
+        ui: &mut egui::Ui,
+        store: &Store,
+        book: &Book,
+    ) -> Option<Bookmark> {
         let title = self
             .list
             .and_then(|id| book.lists.iter().find(|list| list.id == id))
@@ -772,9 +810,8 @@ impl BookmarksUi {
                             for bookmark in rows {
                                 match self.editing.as_mut().filter(|form| form.id == bookmark.id) {
                                     Some(form) => {
-                                        if let Some(
-                                            EditorAction::Saved | EditorAction::Cancelled,
-                                        ) = editor(ui, form, bookmark, store, None)
+                                        if let Some(EditorAction::Saved | EditorAction::Cancelled) =
+                                            editor(ui, form, bookmark, store, None)
                                         {
                                             self.editing = None;
                                         }
@@ -990,7 +1027,10 @@ mod tests {
             "2 bookmarks",
             "•••",
         ] {
-            assert!(seen.iter().any(|seen| seen == text), "missing {text}: {seen:?}");
+            assert!(
+                seen.iter().any(|seen| seen == text),
+                "missing {text}: {seen:?}"
+            );
         }
     }
 
@@ -1020,7 +1060,8 @@ mod tests {
             for clipped in &output.shapes {
                 if let egui::Shape::Text(text) = &clipped.shape {
                     if text.galley.text() == "•••" {
-                        more_at.set(egui::Rect::from_min_size(text.pos, text.galley.size()).center());
+                        more_at
+                            .set(egui::Rect::from_min_size(text.pos, text.galley.size()).center());
                     }
                 }
             }
@@ -1064,7 +1105,10 @@ mod tests {
             assert_eq!(strip(ui, &mut form, &bookmark, &store, Some(5_000)), None);
         });
         for text in ["Now", "Remove", "Done", "In lists", "Ula'tek phase 3"] {
-            assert!(seen.iter().any(|seen| seen == text), "missing {text}: {seen:?}");
+            assert!(
+                seen.iter().any(|seen| seen == text),
+                "missing {text}: {seen:?}"
+            );
         }
         // The bookmark was saved when it was made, so nothing offers Cancel.
         assert!(!seen.iter().any(|seen| seen == "Cancel" || seen == "Save"));
@@ -1108,7 +1152,10 @@ mod tests {
         assert!(!form.save(&store, bookmark.length_ms));
         assert!(form.error);
         form.time = "7:30".into();
-        assert!(!form.save(&store, bookmark.length_ms), "past the pull's end");
+        assert!(
+            !form.save(&store, bookmark.length_ms),
+            "past the pull's end"
+        );
         form.set_ms(45_000);
         form.lists.clear();
         assert!(form.save(&store, bookmark.length_ms));
