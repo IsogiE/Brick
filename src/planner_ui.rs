@@ -45,7 +45,9 @@ const WEEKS_AHEAD: i64 = 12;
 const RAID_WIDTH: f32 = 210.0;
 const RAID_GAP: f32 = 10.0;
 const HEADER_HEIGHT: f32 = 80.0;
-const EDIT_HEADER_HEIGHT: f32 = 170.0;
+/// The name row (22), four rows of fields (26 each), the gaps between them
+/// (6 each) and 4 above and below.
+const EDIT_HEADER_HEIGHT: f32 = 158.0;
 const TOTALS_HEIGHT: f32 = 64.0;
 const SMALL_HEIGHT: f32 = 26.0;
 const FIELD_FILL: Color32 = Color32::from_rgb(38, 42, 50);
@@ -1320,6 +1322,9 @@ fn edit_header(
                         changed = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Without the usual padding around its (empty)
+                        // text, so it is the 22 px square the row is made for.
+                        ui.spacing_mut().button_padding = egui::Vec2::ZERO;
                         let close = ui.add(
                             egui::Button::new("")
                                 .corner_radius(egui::CornerRadius::same(6))
@@ -1433,6 +1438,8 @@ fn edit_header(
                         }
                     }
                 });
+            // As tall as the fields above it.
+            ui.spacing_mut().button_padding.y = 4.0;
             send = ui
                 .add_sized(
                     [cell.width(), SMALL_HEIGHT],

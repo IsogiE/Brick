@@ -262,7 +262,8 @@ struct EventFailure {
     retry_at: Instant,
 }
 
-/// Height kept for the strip of a bookmark that was just made.
+/// Height kept for the strip of a bookmark that was just made, until it has
+/// been drawn once and its own height is known.
 const BOOKMARK_STRIP: f32 = 72.0;
 
 #[derive(Default)]
@@ -437,6 +438,8 @@ pub struct ReviewUi {
     // The member's own bookmarks: the rail's Bookmarks tab and the form open on one.
     bookmarks: crate::bookmarks::Store,
     bookmark_edit: Option<crate::bookmarks_ui::Editor>,
+    /// How tall the strip drew last frame: its lists wrap onto more rows.
+    bookmark_strip_height: Option<f32>,
 }
 
 impl Default for ReviewUi {
@@ -516,6 +519,7 @@ impl Default for ReviewUi {
             pull_clock: None,
             bookmarks: crate::bookmarks::Store::default(),
             bookmark_edit: None,
+            bookmark_strip_height: None,
         }
     }
 }
@@ -910,6 +914,8 @@ impl ReviewUi {
             },
         };
         let Some(id) = self.bookmarks.change(|book| book.add(bookmark)).flatten() else {
+            // The book is full, or the pull is one the server would not keep.
+            self.notice = self.bookmarks.read(|book| book.refusal().to_owned());
             return;
         };
         self.bookmark_edit = self
@@ -2435,8 +2441,13 @@ impl ReviewUi {
         let timeline_height = 30.0 + ui.spacing().item_spacing.y + self.timeline_grid_height();
         // A bookmark that was just made gets a strip between video and timeline.
         let strip_height = if self.bookmark_edit.is_some() && !self.comparing {
-            BOOKMARK_STRIP + 8.0
+            // Never more than the video keeps for itself.
+            self.bookmark_strip_height
+                .unwrap_or(BOOKMARK_STRIP)
+                .min(left.height() * 0.4)
+                + 8.0
         } else {
+            self.bookmark_strip_height = None;
             0.0
         };
         let video = egui::Rect::from_min_max(
@@ -2489,14 +2500,25 @@ impl ReviewUi {
         if strip_height > 0.0 {
             let strip = egui::Rect::from_min_size(
                 egui::pos2(left.left(), video.bottom() + 8.0),
-                egui::vec2(left.width(), BOOKMARK_STRIP),
+                egui::vec2(left.width(), strip_height - 8.0),
             );
-            ui.scope_builder(egui::UiBuilder::new().max_rect(strip), |ui| {
-                ui.set_clip_rect(strip.intersect(ui.clip_rect()));
-                if let Some(command) = self.draw_bookmark_strip(ui) {
-                    action.command = Some(command);
-                }
-            });
+            let drawn = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(strip), |ui| {
+                    ui.set_clip_rect(strip.intersect(ui.clip_rect()));
+                    if let Some(command) = self.draw_bookmark_strip(ui) {
+                        action.command = Some(command);
+                    }
+                    ui.min_rect().height()
+                })
+                .inner;
+            if self.bookmark_edit.is_some()
+                && self
+                    .bookmark_strip_height
+                    .is_none_or(|height| (height - drawn).abs() > 0.5)
+            {
+                self.bookmark_strip_height = Some(drawn);
+                ui.ctx().request_repaint();
+            }
         }
         let timeline = egui::Rect::from_min_max(
             egui::pos2(left.left(), video.bottom() + 8.0 + strip_height),
@@ -2527,11 +2549,10 @@ impl ReviewUi {
                 ui.add_space(8.0);
                 if self.show_pulls {
                     egui::CollapsingHeader::new("Find a log").show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.report_input)
-                                .hint_text("Report link or code")
-                                .desired_width(ui.available_width()),
-                        );
+                        let edit = egui::TextEdit::singleline(&mut self.report_input)
+                            .hint_text("Report link or code")
+                            .desired_width(ui.available_width());
+                        ui.add(crate::stream_widgets::field(ui, edit));
                         if ui
                             .add_enabled(self.work.is_none(), egui::Button::new("Load report"))
                             .clicked()
@@ -3205,9 +3226,12 @@ impl ReviewUi {
         if notes.can_edit {
             ui.horizontal(|ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.note_time)
-                        .hint_text("1:20")
-                        .desired_width(52.0),
+                    crate::stream_widgets::field(
+                        ui,
+                        egui::TextEdit::singleline(&mut self.note_time),
+                    )
+                    .hint_text("1:20")
+                    .desired_width(52.0),
                 );
                 if ui
                     .add_enabled(self.pull_clock.is_some(), egui::Button::new("Now"))
@@ -3220,7 +3244,7 @@ impl ReviewUi {
                 }
             });
             ui.add(
-                egui::TextEdit::singleline(&mut self.note_text)
+                crate::stream_widgets::field(ui, egui::TextEdit::singleline(&mut self.note_text))
                     .hint_text("What to watch for")
                     .char_limit(boss_timeline::MAX_NOTE_TEXT)
                     .desired_width(f32::INFINITY),
@@ -3681,9 +3705,10 @@ impl ReviewUi {
                 }
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut editor.search)
+                        let edit = egui::TextEdit::singleline(&mut editor.search)
                             .hint_text("Search spells…").char_limit(80)
-                            .desired_width((ui.available_width() - 105.0).max(80.0)));
+                            .desired_width((ui.available_width() - 105.0).max(80.0));
+                        ui.add(crate::stream_widgets::field(ui, edit));
                         let advanced = ui.scope(|ui| {
                             // Egui's default hover expansion changes the painted frame.
                             // Keep this compact search-row control the same size in every state.
@@ -3700,8 +3725,9 @@ impl ReviewUi {
                     if editor.advanced {
                         ui.small("Advanced: add a spell ID, change its category or include buff applications.");
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut editor.new_id)
-                                .hint_text("Warcraft Logs spell ID").char_limit(7).desired_width(190.0));
+                            let edit = egui::TextEdit::singleline(&mut editor.new_id)
+                                .hint_text("Warcraft Logs spell ID").char_limit(7).desired_width(190.0);
+                            ui.add(crate::stream_widgets::field(ui, edit));
                             if ui.button("Add spell").clicked() {
                                 match defensives::Preferences::parse_id(&editor.new_id) {
                                     Ok(id) => {
@@ -3865,11 +3891,10 @@ impl ReviewUi {
         if self.notes_tab {
             return self.draw_notes_panel(ui);
         }
-        ui.add(
-            egui::TextEdit::singleline(&mut self.search)
-                .hint_text("Find a player or spell")
-                .desired_width(f32::INFINITY),
-        );
+        let edit = egui::TextEdit::singleline(&mut self.search)
+            .hint_text("Find a player or spell")
+            .desired_width(f32::INFINITY);
+        ui.add(crate::stream_widgets::field(ui, edit));
         if self.kind == EventKind::Deaths {
             ui.horizontal(|ui| {
                 ui.label(
@@ -3894,7 +3919,7 @@ impl ReviewUi {
             });
         } else if self.kind == EventKind::Boss {
             let logged = &view.logged;
-            ui.horizontal(|ui| {
+            crate::stream_widgets::row(ui, |ui| {
                 let mut shown = !hide_row;
                 if ui.checkbox(&mut shown, "Show in timeline").changed() {
                     self.picks().hide_row = !shown;

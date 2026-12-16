@@ -261,31 +261,35 @@ impl ReviewUi {
             .as_ref()
             .is_none_or(|review| review.pulls.is_empty())
         {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Warcraft Logs report").small().color(MUTED));
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.content.report_input)
+            ui.scope(|ui| {
+                // The row is as tall as its button from the start, so the label
+                // and the field before the button are level with it.
+                ui.spacing_mut().interact_size.y = crate::stream_widgets::button_height(ui);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Warcraft Logs report").small().color(MUTED));
+                    let edit = egui::TextEdit::singleline(&mut self.content.report_input)
                         .hint_text("Report link or code")
                         .char_limit(512)
-                        .desired_width(250.0),
-                );
-                if ui
-                    .add_enabled(self.work.is_none(), egui::Button::new("Load report"))
-                    .clicked()
-                    || (edit.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                        && self.work.is_none())
-                {
-                    match report_code_input(&self.content.report_input) {
-                        Some(code) => load = Some(code),
-                        None => {
-                            self.content.failure = Some(
-                                "Enter a Warcraft Logs report link or its 16-character code."
-                                    .into(),
-                            )
+                        .desired_width(250.0);
+                    let edit = ui.add(crate::stream_widgets::field(ui, edit));
+                    if ui
+                        .add_enabled(self.work.is_none(), egui::Button::new("Load report"))
+                        .clicked()
+                        || (edit.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            && self.work.is_none())
+                    {
+                        match report_code_input(&self.content.report_input) {
+                            Some(code) => load = Some(code),
+                            None => {
+                                self.content.failure = Some(
+                                    "Enter a Warcraft Logs report link or its 16-character code."
+                                        .into(),
+                                )
+                            }
                         }
                     }
-                }
+                });
             });
         }
         if let Some(code) = load {

@@ -128,13 +128,12 @@ impl YoutubeUi {
     }
 
     fn draw_input(&mut self, ui: &mut egui::Ui, enabled: bool) {
-        ui.add_enabled(
-            enabled && !self.busy(),
-            egui::TextEdit::singleline(&mut self.draft)
-                .hint_text("YouTube channel link or @handle")
-                .desired_width(f32::INFINITY)
-                .char_limit(512),
-        );
+        let free = enabled && !self.busy();
+        let edit = egui::TextEdit::singleline(&mut self.draft)
+            .hint_text("YouTube channel link or @handle")
+            .desired_width(f32::INFINITY)
+            .char_limit(512);
+        ui.add_enabled(free, crate::stream_widgets::field(ui, edit));
         if ui
             .add_enabled(
                 enabled && !self.busy() && !self.draft.trim().is_empty(),

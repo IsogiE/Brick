@@ -175,6 +175,43 @@ pub fn style(ui: &mut egui::Ui) {
     visuals.widgets.active.bg_fill = SOFT;
     visuals.widgets.active.weak_bg_fill = SOFT;
 }
+/// How tall a button with one line of text is drawn here.
+pub fn button_height(ui: &egui::Ui) -> f32 {
+    let text = ui.text_style_height(&egui::TextStyle::Button);
+    (text + 2.0 * ui.spacing().button_padding.y).max(ui.spacing().interact_size.y)
+}
+
+/// A one-line text field as tall as the buttons beside it, with its text
+/// centred in the box. TextEdit's `min_size` only widens a field, so the
+/// height comes from the margin above and below the line of text.
+pub fn field<'t>(ui: &egui::Ui, edit: egui::TextEdit<'t>) -> egui::TextEdit<'t> {
+    let line = ui.text_style_height(&egui::TextStyle::Body);
+    let margin = ((button_height(ui) - line) / 2.0).round().clamp(0.0, 60.0) as i8;
+    edit.margin(egui::Margin::symmetric(4, margin))
+        .vertical_align(egui::Align::Center)
+}
+
+/// A row as tall as its buttons from the start. A plain `ui.horizontal` row
+/// starts one line of text tall and only grows when a button is added, so
+/// text added before the button would sit above the button's middle.
+pub fn row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    row_of(ui, button_height(ui), add)
+}
+
+/// `row` for a row whose tallest control is `height` tall.
+pub fn row_of<R>(ui: &mut egui::Ui, height: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope(|ui| {
+        let before = std::mem::replace(&mut ui.spacing_mut().interact_size.y, height);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = before;
+            ui.set_min_height(height);
+            add(ui)
+        })
+        .inner
+    })
+    .inner
+}
+
 pub fn tab(ui: &mut egui::Ui, label: &str, selected: bool, width: f32) -> egui::Response {
     button(
         ui,
@@ -573,6 +610,64 @@ pub fn pull(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_field_is_as_tall_as_the_button_beside_it_and_level_with_it() {
+        let ctx = eframe::egui::Context::default();
+        crate::ui::configure_style(&ctx);
+        let mut time = String::from("3:16");
+        let mut name = String::new();
+        let mut rects = Vec::new();
+        for _ in 0..3 {
+            rects.clear();
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                ui.horizontal(|ui| {
+                    let edit = eframe::egui::TextEdit::singleline(&mut time).desired_width(52.0);
+                    rects.push(ui.add(super::field(ui, edit)).rect);
+                    rects.push(ui.button("Now").rect);
+                    let edit = eframe::egui::TextEdit::singleline(&mut name)
+                        .hint_text("Name (optional)")
+                        .desired_width(200.0);
+                    rects.push(ui.add(super::field(ui, edit)).rect);
+                });
+            });
+        }
+        let button = rects[1];
+        for field in [rects[0], rects[2]] {
+            assert!(
+                (field.height() - button.height()).abs() <= 1.0,
+                "{field:?} {button:?}"
+            );
+            assert!(
+                (field.center().y - button.center().y).abs() <= 0.5,
+                "{field:?} {button:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_before_a_button_is_level_with_it() {
+        let ctx = eframe::egui::Context::default();
+        crate::ui::configure_style(&ctx);
+        let mut rects = Vec::new();
+        for _ in 0..3 {
+            rects.clear();
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                super::row(ui, |ui| {
+                    rects.push(ui.label("World of Warcraft").rect);
+                    rects.push(ui.checkbox(&mut true, "Show").rect);
+                    rects.push(ui.button("Add Folder").rect);
+                });
+            });
+        }
+        let button = rects[2];
+        for before in [rects[0], rects[1]] {
+            assert!(
+                (before.center().y - button.center().y).abs() <= 0.5,
+                "{before:?} {button:?}"
+            );
+        }
+    }
+
     use super::*;
     fn pull(report: &str, id: u64, difficulty: u64, start: i64) -> crate::warcraftlogs::Pull {
         crate::warcraftlogs::Pull {

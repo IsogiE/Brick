@@ -323,6 +323,9 @@ impl StreamsUi {
         if self.bookmarks_account.as_ref() != Some(&account) {
             self.bookmarks_account = Some(account);
             self.bookmarks = crate::bookmarks::Store::for_account(user_id, guild_id);
+            // The page's open list and its copy of the book were the last account's.
+            self.bookmarks_page = Default::default();
+            self.bookmark_wanted = None;
             self.competitors.set_bookmarks(self.bookmarks.clone());
             self.review.set_bookmarks(self.bookmarks.clone());
         }
@@ -848,7 +851,7 @@ impl StreamsUi {
             )
             .show(ctx, |ui| {
                 ui.set_width(470.0_f32.min((ctx.content_rect().width() - 72.0).max(280.0)));
-                ui.horizontal(|ui| {
+                crate::stream_widgets::row(ui, |ui| {
                     ui.heading("Player sign-in");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         done |= ui.button("×").on_hover_text("Close").clicked();
@@ -959,6 +962,12 @@ impl StreamsUi {
 
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         crate::stream_widgets::style(ui);
+        if !self.bookmarks.watched() {
+            // A change that arrives from the server shows without waiting
+            // for the mouse to move.
+            let ctx = ui.ctx().clone();
+            self.bookmarks.on_change(move || ctx.request_repaint());
+        }
         self.finish_recording_review();
         self.player_rect = None;
         if self.review.active() && !self.recordings_open && !self.competitors_open {
@@ -1563,6 +1572,9 @@ impl StreamsUi {
             self.focused = None;
             self.selected = None;
             self.notice = None;
+            // A bookmark still waiting for the VOD list is not opened later,
+            // when the member comes back to that tab on their own.
+            self.bookmark_wanted = None;
             if self.competitors_open {
                 // One video view at a time: the competitor player replaces this one.
                 self.stop_player();
@@ -1767,7 +1779,7 @@ impl StreamsUi {
             )
             .show(ctx, |ui| {
                 ui.set_width(470.0_f32.min((ctx.content_rect().width() - 72.0).max(280.0)));
-                ui.horizontal(|ui| {
+                crate::stream_widgets::row(ui, |ui| {
                     ui.heading("Your streams");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         done |= ui.button("×").on_hover_text("Close").clicked();
@@ -2020,13 +2032,11 @@ impl StreamsUi {
         } else {
             "https://youtube.com/live/your-video-id"
         };
-        ui.add_enabled(
-            enabled,
-            egui::TextEdit::singleline(&mut self.drafts[index])
-                .hint_text(hint)
-                .desired_width(f32::INFINITY)
-                .char_limit(512),
-        );
+        let edit = egui::TextEdit::singleline(&mut self.drafts[index])
+            .hint_text(hint)
+            .desired_width(f32::INFINITY)
+            .char_limit(512);
+        ui.add_enabled(enabled, crate::stream_widgets::field(ui, edit));
         let ended = own.is_some_and(|stream| stream.broadcast_state.as_deref() == Some("ended"));
         let label = if twitch {
             "Save channel"

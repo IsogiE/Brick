@@ -216,6 +216,10 @@ pub struct CompetitorsUi {
     /// The guild open in the setup, and the Raider.IO link pasted for it.
     setup_pick: usize,
     guild_link: String,
+    /// Goes up when a guild or stream row is removed or the setup is read
+    /// again, so a field never inherits the undo history or focus of the
+    /// field that stood in its place.
+    setup_generation: u64,
     /// Guilds and channels officers typed, checked with the server.
     checks: HashMap<competitors::Lookup, CheckState>,
     /// Checks in line, each with the moment it may start.
@@ -277,6 +281,7 @@ impl Default for CompetitorsUi {
             setup_saved: None,
             setup_pick: 0,
             guild_link: String::new(),
+            setup_generation: 0,
             checks: HashMap::new(),
             check_queue: VecDeque::new(),
             setup_work: None,
@@ -869,12 +874,27 @@ impl CompetitorsUi {
             return;
         };
         let crate::bookmarks::Source::Rwf {
-            encounter, pull, ..
-        } = bookmark.source
+            guild,
+            raid,
+            difficulty,
+            encounter,
+            pull,
+            ..
+        } = &bookmark.source
         else {
             self.bookmark_pending = None;
             return;
         };
+        let (encounter, pull) = (*encounter, *pull);
+        if Some(guild) != self.guild.as_ref()
+            || Some(raid) != self.tier.as_ref()
+            || *difficulty != self.difficulty
+        {
+            // The member opened another guild, raid or difficulty while this
+            // one's pulls were read: the bookmark is not played over it.
+            self.bookmark_pending = None;
+            return;
+        }
         let Some(loaded) = self
             .pulls
             .as_ref()
@@ -953,6 +973,8 @@ impl CompetitorsUi {
             },
         };
         let Some(id) = self.bookmarks.change(|book| book.add(bookmark)).flatten() else {
+            // The book is full, or the pull is one the server would not keep.
+            self.notice = self.bookmarks.read(|book| book.refusal().to_owned());
             return;
         };
         self.bookmark_edit = self
@@ -1087,9 +1109,16 @@ impl CompetitorsUi {
                         self.pulls = None;
                         self.notes = None;
                     } else {
+                        // Opens on the guild whose pulls were open.
+                        self.setup_pick = setup
+                            .guilds
+                            .iter()
+                            .position(|guild| Some(&guild.id) == self.guild.as_ref())
+                            .unwrap_or(0);
                         self.setup_saved = Some(setup.clone());
                         self.setup = Some(setup);
-                        self.setup_pick = 0;
+                        self.guild_link.clear();
+                        self.setup_generation += 1;
                         // Show what the saved guilds and channels are.
                         for lookup in setup_lookups(self.setup.as_ref()) {
                             self.ask(lookup, false);
@@ -1701,6 +1730,7 @@ impl CompetitorsUi {
                     self.setup = None;
                     self.setup_error = None;
                     self.setup_work = None;
+                    self.guild_link.clear();
                 }
                 ui.add_space(8.0);
                 ui.hyperlink_to(RichText::new("Raider.IO").small(), "https://raider.io");
@@ -2027,8 +2057,13 @@ impl CompetitorsUi {
                 (((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) * length_ms as f32) as i64
             };
             if response.drag_started() {
+                // Where the mouse went down, not where it had got to by the
+                // time the move counted as a drag.
+                let pressed = ui
+                    .input(|input| input.pointer.press_origin())
+                    .or(response.interact_pointer_pos());
                 self.mark_drag = handle
-                    .zip(response.interact_pointer_pos())
+                    .zip(pressed)
                     .is_some_and(|(x, pos)| (pos.x - x).abs() <= MARK_GRAB);
             }
             if self.mark_drag {
@@ -2136,13 +2171,13 @@ impl CompetitorsUi {
                 ui.label(RichText::new("NOTES").small().strong().color(MUTED));
                 if notes.can_edit {
                     control_row(ui, CONTROL_ROW, |ui| {
-                        let boxed = egui::vec2(0.0, CONTROL_ROW - 2.0);
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.note_time)
-                                .hint_text("1:20")
-                                .desired_width(52.0)
-                                .min_size(boxed)
-                                .vertical_align(egui::Align::Center),
+                            crate::stream_widgets::field(
+                                ui,
+                                egui::TextEdit::singleline(&mut self.note_time),
+                            )
+                            .hint_text("1:20")
+                            .desired_width(52.0),
                         );
                         if ui
                             .add_enabled(self.fight_ms().is_some(), egui::Button::new("Now"))
@@ -2154,12 +2189,13 @@ impl CompetitorsUi {
                         }
                         let add = ui.add_enabled(!saving, egui::Button::new("Add note"));
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.note_text)
-                                .hint_text("Note")
-                                .char_limit(boss_timeline::MAX_NOTE_TEXT)
-                                .desired_width(f32::INFINITY)
-                                .min_size(boxed)
-                                .vertical_align(egui::Align::Center),
+                            crate::stream_widgets::field(
+                                ui,
+                                egui::TextEdit::singleline(&mut self.note_text),
+                            )
+                            .hint_text("Note")
+                            .char_limit(boss_timeline::MAX_NOTE_TEXT)
+                            .desired_width(f32::INFINITY),
                         );
                         if add.clicked() {
                             let added = boss_timeline::parse_clock(&self.note_time)
@@ -2241,7 +2277,7 @@ impl CompetitorsUi {
         }
         let ctx = ui.ctx().clone();
         let mut asks: Vec<competitors::Lookup> = Vec::new();
-        let (mut save, mut discard, mut close) = (false, false, false);
+        let (mut save, mut discard, mut close, mut reload) = (false, false, false, false);
         let unsaved = self.setup != self.setup_saved;
         let problem = self.setup.as_ref().and_then(|setup| setup.problem());
 
@@ -2271,6 +2307,15 @@ impl CompetitorsUi {
                         egui::Button::new(label).fill(ACCENT),
                     )
                     .clicked();
+                if problem.is_none() && self.setup_error.is_some() && !saving {
+                    // A save the server refused, most often because another
+                    // officer saved first: saving again can't work until the
+                    // setup is read again.
+                    reload = ui
+                        .button("Reload")
+                        .on_hover_text("Read the setup again. Your unsaved changes are dropped.")
+                        .clicked();
+                }
                 if let Some(message) = problem.as_deref().or(self.setup_error.as_deref()) {
                     ui.label(RichText::new(message).color(ERROR));
                 } else if unsaved {
@@ -2281,110 +2326,134 @@ impl CompetitorsUi {
         ui.add_space(10.0);
 
         let height = ui.available_height();
-        ui.horizontal_top(|ui| {
-            // Left: the guilds we follow, each with a show switch.
-            ui.allocate_ui_with_layout(
-                egui::vec2(280.0, height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(280.0);
-                    ui.label(
-                        RichText::new("GUILDS WE FOLLOW")
-                            .small()
-                            .strong()
-                            .color(MUTED),
-                    );
-                    ui.add_space(4.0);
-                    let setup = self.setup.as_mut().expect("setup is loaded");
-                    let mut pick = None;
-                    for (index, guild) in setup.guilds.iter_mut().enumerate() {
-                        let on = index == self.setup_pick;
-                        let streams = guild.povs.len();
-                        let place = format!(
-                            "{} · {} · {streams} stream{}",
-                            guild.region.to_uppercase(),
-                            guild.realm,
-                            if streams == 1 { "" } else { "s" }
+        // Nothing typed while a save is on its way would be part of it.
+        ui.add_enabled_ui(!saving, |ui| {
+            ui.horizontal_top(|ui| {
+                // Left: the guilds we follow, each with a show switch.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(280.0, height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(280.0);
+                        ui.label(
+                            RichText::new("GUILDS WE FOLLOW")
+                                .small()
+                                .strong()
+                                .color(MUTED),
                         );
-                        let response = egui::Frame::new()
-                            .fill(if on { SELECTED } else { PANEL })
-                            .stroke(egui::Stroke::new(
-                                1.0_f32,
-                                if on { ACCENT } else { Color32::TRANSPARENT },
-                            ))
-                            .corner_radius(6.0)
-                            .inner_margin(egui::Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        let name = if guild.name.trim().is_empty() {
-                                            "New guild"
-                                        } else {
-                                            guild.name.as_str()
-                                        };
-                                        ui.label(RichText::new(name).strong().color(TEXT));
-                                        ui.label(RichText::new(place).small().color(MUTED));
-                                    });
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            toggle(ui, &mut guild.visible)
-                                                .on_hover_text("Show this guild to raiders");
-                                        },
-                                    );
-                                });
-                            })
-                            .response
-                            .interact(egui::Sense::click());
-                        if response.clicked() {
-                            pick = Some(index);
-                        }
                         ui.add_space(4.0);
-                    }
-                    ui.label(
-                        RichText::new("The switch hides a guild from raiders without deleting it.")
+                        let setup = self.setup.as_mut().expect("setup is loaded");
+                        let mut pick = None;
+                        for (index, guild) in setup.guilds.iter_mut().enumerate() {
+                            let on = index == self.setup_pick;
+                            let streams = guild.povs.len();
+                            let place = format!(
+                                "{} · {} · {streams} stream{}",
+                                guild.region.to_uppercase(),
+                                guild.realm,
+                                if streams == 1 { "" } else { "s" }
+                            );
+                            let response = egui::Frame::new()
+                                .fill(if on { SELECTED } else { PANEL })
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    if on { ACCENT } else { Color32::TRANSPARENT },
+                                ))
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            let name = if guild.name.trim().is_empty() {
+                                                "New guild"
+                                            } else {
+                                                guild.name.as_str()
+                                            };
+                                            ui.label(RichText::new(name).strong().color(TEXT));
+                                            ui.label(RichText::new(place).small().color(MUTED));
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                toggle(ui, &mut guild.visible)
+                                                    .on_hover_text("Show this guild to raiders");
+                                            },
+                                        );
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if response.clicked() {
+                                pick = Some(index);
+                            }
+                            ui.add_space(4.0);
+                        }
+                        ui.label(
+                            RichText::new(
+                                "The switch hides a guild from raiders without deleting it.",
+                            )
                             .small()
                             .color(MUTED),
-                    );
-                    ui.add_space(6.0);
-                    if setup.guilds.len() < 32
-                        && ui
-                            .add_sized(egui::vec2(280.0, 30.0), egui::Button::new("+ Add a guild"))
-                            .clicked()
-                    {
-                        setup.add_guild();
-                        pick = Some(setup.guilds.len() - 1);
-                    }
-                    if let Some(index) = pick {
-                        self.setup_pick = index;
-                        self.guild_link.clear();
-                    }
-                },
-            );
-            ui.add_space(18.0);
+                        );
+                        ui.add_space(6.0);
+                        if setup.guilds.len() < 32
+                            && ui
+                                .add_sized(
+                                    egui::vec2(280.0, 30.0),
+                                    egui::Button::new("+ Add a guild"),
+                                )
+                                .clicked()
+                        {
+                            setup.add_guild();
+                            pick = Some(setup.guilds.len() - 1);
+                        }
+                        if let Some(index) = pick {
+                            self.setup_pick = index;
+                            self.guild_link.clear();
+                        }
+                    },
+                );
+                ui.add_space(18.0);
 
-            // Right: the picked guild, step by step, then the shared settings.
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("competitor-setup")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            // Room for the scroll bar, so card edges stay in view.
-                            ui.set_max_width(ui.available_width() - 14.0);
-                            self.draw_setup_guild(ui, &mut asks);
-                            ui.add_space(12.0);
-                            self.draw_setup_shared(ui);
-                        });
-                },
-            );
+                // Right: the picked guild, step by step, then the shared settings.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("competitor-setup")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                // Room for the scroll bar, so card edges stay in view.
+                                ui.set_max_width(ui.available_width() - 14.0);
+                                // Each guild's fields are its own: a field of
+                                // one guild never takes over what was typed or
+                                // undone in the same place of another.
+                                let own = (
+                                    self.setup
+                                        .as_ref()
+                                        .and_then(|setup| setup.guilds.get(self.setup_pick))
+                                        .map(|guild| guild.id.clone()),
+                                    self.setup_generation,
+                                );
+                                ui.push_id(own, |ui| self.draw_setup_guild(ui, &mut asks));
+                                ui.add_space(12.0);
+                                self.draw_setup_shared(ui);
+                            });
+                    },
+                );
+            })
         });
 
         for lookup in asks {
             self.ask(lookup, true);
+        }
+        if reload {
+            self.setup = None;
+            self.setup_saved = None;
+            self.setup_error = None;
+            self.guild_link.clear();
         }
         if save {
             let next = self.setup.clone().expect("setup is loaded");
@@ -2398,12 +2467,14 @@ impl CompetitorsUi {
             self.setup = self.setup_saved.clone();
             self.setup_error = None;
             self.guild_link.clear();
+            self.setup_generation += 1;
         }
         if close {
             self.setup_open = false;
             self.setup = None;
             self.setup_saved = None;
             self.setup_error = None;
+            self.guild_link.clear();
         }
     }
 
@@ -2421,6 +2492,7 @@ impl CompetitorsUi {
             return;
         };
         let mut remove_guild = false;
+        let mut rows_moved = false;
         let guild_lookup =
             (!guild.realm.trim().is_empty() && !guild.guild.trim().is_empty()).then(|| {
                 competitors::Lookup::Guild {
@@ -2435,7 +2507,7 @@ impl CompetitorsUi {
             ui.label(RichText::new("Paste the guild's Raider.IO link").color(TEXT_SOFT));
             control_row(ui, CONTROL_ROW, |ui| {
                 let link = ui.add(
-                    egui::TextEdit::singleline(&mut self.guild_link)
+                    field(ui, egui::TextEdit::singleline(&mut self.guild_link))
                         .hint_text("https://raider.io/guilds/us/illidan/Liquid")
                         .desired_width(ui.available_width() - 220.0),
                 );
@@ -2583,17 +2655,19 @@ impl CompetitorsUi {
                                         .hint_text("twitch.tv/teamliquid")
                                         .desired_width(wide),
                                 );
-                                if edit.lost_focus() && !pov.twitch.trim().is_empty() {
-                                    pov.twitch = competitors::twitch_from(&pov.twitch);
-                                    asks.push(competitors::Lookup::Twitch(pov.twitch.clone()));
-                                }
+                                // Tidied and checked whenever the field
+                                // is not being typed in, however focus left
+                                // it: Tab, a click on Save, a row removed.
                                 if !pov.twitch.trim().is_empty() && !edit.has_focus() {
-                                    found_label(
-                                        ui,
-                                        checks
-                                            .get(&competitors::Lookup::Twitch(pov.twitch.clone())),
-                                        "Not found on Twitch",
-                                    );
+                                    let tidy = competitors::twitch_from(&pov.twitch);
+                                    if tidy != pov.twitch {
+                                        pov.twitch = tidy;
+                                    }
+                                    let lookup = competitors::Lookup::Twitch(pov.twitch.clone());
+                                    if edit.lost_focus() || checks.get(&lookup).is_none() {
+                                        asks.push(lookup.clone());
+                                    }
+                                    found_label(ui, checks.get(&lookup), "Not found on Twitch");
                                 }
                             });
                             labelled(ui, "YouTube channel link (optional)", wide, |ui| {
@@ -2602,18 +2676,25 @@ impl CompetitorsUi {
                                         .hint_text("youtube.com/@TeamLiquidMMO")
                                         .desired_width(wide),
                                 );
-                                if edit.lost_focus() && !pov.youtube.trim().is_empty() {
-                                    pov.youtube = competitors::youtube_from(&pov.youtube);
-                                    asks.push(competitors::Lookup::Youtube(pov.youtube.clone()));
-                                }
                                 if !pov.youtube.trim().is_empty() && !edit.has_focus() {
-                                    found_label(
-                                        ui,
-                                        checks.get(&competitors::Lookup::Youtube(
-                                            pov.youtube.clone(),
-                                        )),
-                                        "Not found on YouTube",
-                                    );
+                                    let tidy = competitors::youtube_from(&pov.youtube);
+                                    if tidy != pov.youtube {
+                                        pov.youtube = tidy;
+                                    }
+                                    let lookup = competitors::Lookup::Youtube(pov.youtube.clone());
+                                    // A handle still standing is asked for
+                                    // again: its id may be known by now.
+                                    if edit.lost_focus()
+                                        || checks.get(&lookup).is_none()
+                                        || (pov.youtube.starts_with('@')
+                                            && matches!(
+                                                checks.get(&lookup),
+                                                Some(CheckState::Done(Some(_)))
+                                            ))
+                                    {
+                                        asks.push(lookup.clone());
+                                    }
+                                    found_label(ui, checks.get(&lookup), "Not found on YouTube");
                                 }
                             });
                             // An empty label above it, so it sits level with
@@ -2629,6 +2710,7 @@ impl CompetitorsUi {
             }
             if let Some(number) = remove_pov {
                 guild.povs.remove(number);
+                rows_moved = true;
             }
             if guild.povs.len() < competitors::MAX_POVS
                 && ui
@@ -2654,6 +2736,10 @@ impl CompetitorsUi {
             setup.guilds.remove(self.setup_pick);
             self.setup_pick = self.setup_pick.saturating_sub(1);
             self.guild_link.clear();
+            rows_moved = true;
+        }
+        if rows_moved {
+            self.setup_generation += 1;
         }
     }
 
@@ -2704,13 +2790,31 @@ impl CompetitorsUi {
     /// Puts one setup check in line, unless it is there or already ran. What
     /// the officer just typed goes `first`; a saved setup's checks follow.
     fn ask(&mut self, lookup: competitors::Lookup, first: bool) {
+        // A handle that was found before is its channel id at once.
+        if let (
+            competitors::Lookup::Youtube(typed),
+            Some(CheckState::Done(Some(competitors::Found { id: Some(id), .. }))),
+        ) = (&lookup, self.checks.get(&lookup))
+        {
+            let (typed, id) = (typed.clone(), id.clone());
+            self.keep_channel_id(&typed, &id);
+            return;
+        }
         if matches!(&lookup, competitors::Lookup::Youtube(id) if id.is_empty())
             || matches!(&lookup, competitors::Lookup::Twitch(login) if login.is_empty())
             || matches!(
                 self.checks.get(&lookup),
-                Some(CheckState::Waiting(_) | CheckState::Running(..) | CheckState::Done(_))
+                Some(CheckState::Waiting(_) | CheckState::Running(..) | CheckState::Done(Some(_)))
             )
+            // "Not found" is asked again when the officer types it again:
+            // they may have just fixed the channel. The server does the same.
+            || (!first && matches!(self.checks.get(&lookup), Some(CheckState::Done(None))))
         {
+            return;
+        }
+        // What the server would refuse as no guild or channel isn't asked.
+        if !lookup.askable() {
+            self.checks.insert(lookup, CheckState::Done(None));
             return;
         }
         self.checks.insert(lookup.clone(), CheckState::Waiting(0));
@@ -2719,6 +2823,23 @@ impl CompetitorsUi {
             self.check_queue.push_front(entry);
         } else {
             self.check_queue.push_back(entry);
+        }
+    }
+
+    /// The setup keeps a YouTube channel by its id: every stream typed as
+    /// the handle `typed` gets `id`.
+    fn keep_channel_id(&mut self, typed: &str, id: &str) {
+        if typed == id {
+            return;
+        }
+        for pov in self
+            .setup
+            .iter_mut()
+            .flat_map(|setup| setup.guilds.iter_mut())
+            .flat_map(|guild| guild.povs.iter_mut())
+            .filter(|pov| pov.youtube == typed)
+        {
+            pov.youtube = id.to_owned();
         }
     }
 
@@ -2752,15 +2873,7 @@ impl CompetitorsUi {
                         (&lookup, found.as_ref().and_then(|found| found.id.clone()))
                     {
                         if *typed != id {
-                            for pov in self
-                                .setup
-                                .iter_mut()
-                                .flat_map(|setup| setup.guilds.iter_mut())
-                                .flat_map(|guild| guild.povs.iter_mut())
-                                .filter(|pov| pov.youtube == *typed)
-                            {
-                                pov.youtube = id.clone();
-                            }
+                            self.keep_channel_id(typed, &id);
                             self.checks.insert(
                                 competitors::Lookup::Youtube(id),
                                 CheckState::Done(found.clone()),
@@ -3545,13 +3658,68 @@ mod tests {
             .checks
             .values()
             .all(|state| matches!(state, CheckState::Waiting(0))));
-        // A finished check is not asked again; a failed one is.
-        ui.checks.insert(twitch("typed"), CheckState::Done(None));
+        // A found channel is not asked again. A failed check is, and so is
+        // "not found" when the officer types it again.
+        let found = || {
+            CheckState::Done(Some(competitors::Found {
+                name: "Found".into(),
+                id: None,
+            }))
+        };
+        ui.checks.insert(twitch("typed"), found());
         ui.checks.insert(twitch("saved_one"), CheckState::Failed);
+        ui.checks
+            .insert(twitch("saved_two"), CheckState::Done(None));
         ui.check_queue.clear();
         ui.ask(twitch("typed"), true);
         ui.ask(twitch("saved_one"), true);
-        assert_eq!(ui.check_queue.len(), 1);
+        ui.ask(twitch("saved_two"), false);
+        let line: Vec<_> = ui.check_queue.iter().map(|(lookup, _)| lookup).collect();
+        assert_eq!(line, [&twitch("saved_one")]);
+        ui.ask(twitch("saved_two"), true);
+        assert_eq!(ui.check_queue.len(), 2);
+    }
+
+    #[test]
+    fn a_name_the_server_would_refuse_is_not_found_without_asking() {
+        let mut ui = CompetitorsUi::default();
+        let lookup = competitors::Lookup::Youtube("youtube.com/c/Liquid".into());
+        ui.ask(lookup.clone(), true);
+        assert!(ui.check_queue.is_empty());
+        assert!(matches!(
+            ui.checks.get(&lookup),
+            Some(CheckState::Done(None))
+        ));
+    }
+
+    #[test]
+    fn a_handle_found_before_is_its_channel_id_at_once() {
+        let mut ui = CompetitorsUi::default();
+        let mut setup = competitors::Setup::default();
+        let pov = |youtube: &str| competitors::Pov {
+            name: "Guild stream".into(),
+            youtube: youtube.into(),
+            ..Default::default()
+        };
+        setup.guilds.push(competitors::SetupGuild {
+            id: "liquid".into(),
+            povs: vec![pov("@TeamLiquidMMO"), pov("@Other")],
+            ..Default::default()
+        });
+        ui.setup = Some(setup);
+        let handle = competitors::Lookup::Youtube("@TeamLiquidMMO".into());
+        ui.checks.insert(
+            handle.clone(),
+            CheckState::Done(Some(competitors::Found {
+                name: "Team Liquid MMO".into(),
+                id: Some("UCANKeVhjyPq-BihWPg_k9Hw".into()),
+            })),
+        );
+        ui.ask(handle, true);
+        assert!(ui.check_queue.is_empty());
+        let povs = &ui.setup.as_ref().unwrap().guilds[0].povs;
+        assert_eq!(povs[0].youtube, "UCANKeVhjyPq-BihWPg_k9Hw");
+        assert_eq!(povs[1].youtube, "@Other");
     }
 
     #[test]

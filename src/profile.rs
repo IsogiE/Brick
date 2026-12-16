@@ -357,12 +357,11 @@ impl ProfileUi {
             ui.spacing_mut().interact_size.y = role_control_height(ui);
             ui.horizontal(|ui| {
                 ui.label("Name");
-                let name = ui.add(
-                    egui::TextEdit::singleline(&mut self.name)
-                        .hint_text(discord_name)
-                        .char_limit(64)
-                        .desired_width(190.0),
-                );
+                let edit = egui::TextEdit::singleline(&mut self.name)
+                    .hint_text(discord_name)
+                    .char_limit(64)
+                    .desired_width(190.0);
+                let name = ui.add(crate::stream_widgets::field(ui, edit));
                 save |= name.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             });
             ui.horizontal(|ui| {
@@ -400,7 +399,7 @@ impl ProfileUi {
         }
         ui.add_space(6.0);
         if let Some(cancel) = &self.link_cancel {
-            ui.horizontal(|ui| {
+            crate::stream_widgets::row(ui, |ui| {
                 // The worker wakes egui when the sign-in ends, so the wait
                 // needs no animation and no frames of its own.
                 let size = ui.spacing().interact_size.y;
