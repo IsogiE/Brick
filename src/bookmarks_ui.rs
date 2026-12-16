@@ -703,29 +703,33 @@ impl BookmarksUi {
         };
         let mut done = false;
         let mut cancel = false;
+        // The name, then Cancel and Save at the right, as in a bookmark's form.
         ui.horizontal(|ui| {
-            ui.spacing_mut().interact_size.y = 28.0;
-            let save = ui.add(
-                egui::Button::new(
-                    RichText::new("Save")
-                        .strong()
-                        .color(Color32::from_rgb(22, 18, 12)),
-                )
-                .fill(ACCENT),
-            );
-            cancel = ui.button("Cancel").clicked();
-            let field = ui.add(
-                crate::stream_widgets::field(ui, egui::TextEdit::singleline(&mut edit.name))
-                    .id_salt(("bookmark-list-name", edit.id))
-                    .hint_text("List name")
-                    .char_limit(MAX_LIST_NAME)
-                    .desired_width(f32::INFINITY),
-            );
-            if std::mem::take(&mut edit.focus) {
-                field.request_focus();
-            }
-            done = save.clicked()
-                || (field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().interact_size.y = 28.0;
+                let save = ui.add(
+                    egui::Button::new(
+                        RichText::new("Save")
+                            .strong()
+                            .color(Color32::from_rgb(22, 18, 12)),
+                    )
+                    .fill(ACCENT),
+                );
+                cancel = ui.button("Cancel").clicked();
+                let field = ui.add(
+                    crate::stream_widgets::field(ui, egui::TextEdit::singleline(&mut edit.name))
+                        .id_salt(("bookmark-list-name", edit.id))
+                        .hint_text("List name")
+                        .char_limit(MAX_LIST_NAME)
+                        .desired_width(f32::INFINITY),
+                );
+                if std::mem::take(&mut edit.focus) {
+                    field.request_focus();
+                }
+                done = save.clicked()
+                    || (field.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+            });
         });
         if done && !edit.name.trim().is_empty() {
             let (id, name) = (edit.id, edit.name.clone());
@@ -990,6 +994,11 @@ fn wide_row(ui: &mut egui::Ui, bookmark: &Bookmark, lists: &[List]) -> Option<Ro
                 egui::vec2(40.0, 18.0),
                 egui::Label::new(RichText::new(clock(bookmark.at_ms)).strong().color(MARK)),
             );
+            // The columns are as wide on every row, whichever lists a
+            // bookmark is in, so the raiders line up down the page.
+            let rest = ui.available_width();
+            let half = (rest * 0.5).max(120.0);
+            let lists_width = (rest * 0.2).max(60.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 action = more(ui, bookmark);
                 let names: Vec<&str> = lists
@@ -999,13 +1008,21 @@ fn wide_row(ui: &mut egui::Ui, bookmark: &Bookmark, lists: &[List]) -> Option<Ro
                     .collect();
                 if !names.is_empty() {
                     ui.add_space(8.0);
-                    ui.add(
-                        egui::Label::new(RichText::new(names.join(", ")).small().color(SOFT_TEXT))
-                            .truncate(),
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(lists_width, 18.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(names.join(", ")).small().color(SOFT_TEXT),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(names.join(", "));
+                        },
                     );
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let half = (ui.available_width() * 0.55).max(120.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(half, 34.0),
                         egui::Layout::top_down(egui::Align::Min),
@@ -1032,10 +1049,15 @@ mod tests {
     use super::*;
     use crate::bookmarks::sample;
 
-    fn texts(ctx: &egui::Context, mut draw: impl FnMut(&mut egui::Ui)) -> Vec<String> {
-        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+    fn texts(ctx: &egui::Context, draw: impl FnMut(&mut egui::Ui)) -> Vec<String> {
+        placed(ctx, draw).into_iter().map(|(text, _)| text).collect()
+    }
+
+    /// Every text drawn, with where its left edge is.
+    fn placed(ctx: &egui::Context, mut draw: impl FnMut(&mut egui::Ui)) -> Vec<(String, f32)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, f32)>) {
             match shape {
-                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Text(text) => out.push((text.galley.text().to_owned(), text.pos.x)),
                 egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, out)),
                 _ => {}
             }
@@ -1119,6 +1141,27 @@ mod tests {
                 "missing {text}: {seen:?}"
             );
         }
+    }
+
+    #[test]
+    fn raiders_line_up_down_the_page_whichever_lists_a_bookmark_is_in() {
+        // One bookmark is in a list and shows its name; the other is in none.
+        let (store, _, _) = store();
+        let mut page = BookmarksUi::default();
+        let ctx = egui::Context::default();
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            seen = placed(&ctx, |ui| {
+                page.draw(ui, &store);
+            });
+        }
+        let left = |wanted: &str| {
+            seen.iter()
+                .find(|(text, _)| text == wanted)
+                .map(|(_, x)| *x)
+                .unwrap_or_else(|| panic!("missing {wanted}: {seen:?}"))
+        };
+        assert!((left("Guild stream") - left("Penkek")).abs() <= 0.5);
     }
 
     #[test]
