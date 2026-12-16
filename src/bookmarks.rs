@@ -1,14 +1,17 @@
 //! A member's own bookmarks: a moment of one stream's video of one pull, in
 //! their guild's VODs or in RWF Guilds, and the lists they sort them into.
-//! Kept on this computer, one file per Brick account; nobody else sees them.
+//! Kept on this computer, one file per Brick account and guild, and mirrored
+//! to that guild's server so the member's other computers show the same book.
+//! Nobody else sees them.
 
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::Read,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     thread,
+    time::Duration,
 };
 
 /// A Twitch stream marker's description holds this many characters.
@@ -16,8 +19,15 @@ pub const MAX_NAME: usize = 140;
 pub const MAX_LIST_NAME: usize = 60;
 // Bounds on what one account's file may hold, so a damaged file is never read whole.
 const MAX_BYTES: usize = 4 * 1024 * 1024;
-const MAX_BOOKMARKS: usize = 5000;
-const MAX_LISTS: usize = 200;
+// The server's limits for one member.
+const MAX_BOOKMARKS: usize = 1000;
+const MAX_LISTS: usize = 100;
+/// How long a change that could not be sent waits before the next try.
+const RETRY: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_secs(30)
+};
 
 /// Where a bookmark plays from.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -211,10 +221,127 @@ impl Book {
             .count()
     }
 
-    fn parse(bytes: &[u8]) -> Option<Self> {
-        let book: Self = serde_json::from_slice(bytes).ok()?;
-        (book.bookmarks.len() <= MAX_BOOKMARKS && book.lists.len() <= MAX_LISTS).then_some(book)
+    fn within_limits(&self) -> bool {
+        self.bookmarks.len() <= MAX_BOOKMARKS && self.lists.len() <= MAX_LISTS
     }
+}
+
+/// The file on this computer: the book, the server revision it matches, and
+/// whether it holds changes the server has not taken yet.
+#[derive(Default, Deserialize, Serialize)]
+struct Saved {
+    #[serde(flatten)]
+    book: Book,
+    #[serde(default)]
+    synced: u64,
+    #[serde(default)]
+    dirty: bool,
+}
+
+/// The member's book as their guild's server holds it.
+pub struct Remote {
+    pub revision: u64,
+    pub book: Book,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The server holds a newer book than the one this change was made on.
+    Stale,
+    /// Not reachable right now.
+    Later,
+    /// The server will not take this request; trying again would not help.
+    Refused,
+}
+
+pub trait Server: Send + Sync {
+    fn load(&self) -> Result<Remote, Failure>;
+    /// Replaces the book made on `revision`; answers the new revision.
+    fn save(&self, revision: u64, book: &Book) -> Result<u64, Failure>;
+}
+
+/// The signed-in member's book at `/v1/bookmarks` of one guild.
+struct Http {
+    user_id: String,
+    guild_id: String,
+}
+
+#[derive(Deserialize)]
+struct Wire {
+    revision: u64,
+    #[serde(default)]
+    available: Option<bool>,
+    #[serde(flatten)]
+    book: Book,
+}
+
+impl Http {
+    fn call(
+        &self,
+        method: reqwest::Method,
+        body: Option<serde_json::Value>,
+    ) -> Result<Remote, Failure> {
+        let access = crate::discord_auth::current_access_token().map_err(|_| Failure::Later)?;
+        // Never another account's or guild's book.
+        if access.user_id != self.user_id || access.guild_id != self.guild_id {
+            return Err(Failure::Later);
+        }
+        let url = access
+            .endpoint("/v1/bookmarks")
+            .map_err(|_| Failure::Later)?;
+        let mut request = crate::presence::http_client()
+            .map_err(|_| Failure::Later)?
+            .request(method, url)
+            .timeout(Duration::from_secs(20))
+            .bearer_auth(access.secret());
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().map_err(|_| Failure::Later)?;
+        let status = response.status();
+        if status.as_u16() == 409 {
+            return Err(Failure::Stale);
+        }
+        if !status.is_success() {
+            let later = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
+            return Err(if later {
+                Failure::Later
+            } else {
+                Failure::Refused
+            });
+        }
+        let bytes = crate::download::read_response(response, MAX_BYTES as u64, "Bookmark request")
+            .map_err(|_| Failure::Later)?;
+        let wire: Wire = serde_json::from_slice(&bytes).map_err(|_| Failure::Later)?;
+        if wire.available == Some(false) || !wire.book.within_limits() {
+            return Err(Failure::Later);
+        }
+        Ok(Remote {
+            revision: wire.revision,
+            book: wire.book,
+        })
+    }
+}
+
+impl Server for Http {
+    fn load(&self) -> Result<Remote, Failure> {
+        self.call(reqwest::Method::GET, None)
+    }
+
+    fn save(&self, revision: u64, book: &Book) -> Result<u64, Failure> {
+        let mut body = serde_json::to_value(book).map_err(|_| Failure::Refused)?;
+        body.as_object_mut()
+            .ok_or(Failure::Refused)?
+            .insert("revision".into(), revision.into());
+        self.call(reqwest::Method::PUT, Some(body))
+            .map(|remote| remote.revision)
+    }
+}
+
+enum Step {
+    Done,
+    Again,
+    Later,
 }
 
 struct State {
@@ -225,6 +352,12 @@ struct State {
     ready: bool,
     writing: bool,
     revision: u64,
+    server: Option<Arc<dyn Server>>,
+    /// The server revision this book matches or was changed from.
+    synced: u64,
+    /// The book holds changes the server has not taken yet.
+    dirty: bool,
+    syncing: bool,
 }
 
 /// One account's book, shared by the views that show it.
@@ -245,49 +378,69 @@ impl Store {
             ready: true,
             writing: false,
             revision: 0,
+            server: None,
+            synced: 0,
+            dirty: false,
+            syncing: false,
         })))
     }
 
-    /// The signed-in account's book, read off the GUI thread.
-    pub fn for_account(user_id: &str) -> Self {
-        // Account ids are Discord's numbers; anything else never names a file.
-        let named = !user_id.is_empty()
-            && user_id.len() <= 32
-            && user_id.bytes().all(|byte| byte.is_ascii_alphanumeric());
-        let path = named
-            .then(|| crate::addon::config_dir().ok())
-            .flatten()
-            .map(|dir| dir.join(format!("bookmarks-{user_id}.json")));
-        Self::open(path)
-    }
-
-    fn open(path: Option<PathBuf>) -> Self {
-        let Some(path) = path else {
+    /// The signed-in account's book in one guild, read off the GUI thread
+    /// and then brought in line with that guild's server.
+    pub fn for_account(user_id: &str, guild_id: &str) -> Self {
+        // Both ids are Discord's numbers; anything else never names a file.
+        let named = |id: &str, limit: usize| {
+            !id.is_empty() && id.len() <= limit && id.bytes().all(|byte| byte.is_ascii_digit())
+        };
+        if !named(user_id, 32) || !named(guild_id, 20) {
+            return Self::in_memory();
+        }
+        let Ok(dir) = crate::addon::config_dir() else {
             return Self::in_memory();
         };
+        Self::open(
+            dir.join(format!("bookmarks-{user_id}-{guild_id}.json")),
+            Some(Arc::new(Http {
+                user_id: user_id.to_owned(),
+                guild_id: guild_id.to_owned(),
+            })),
+        )
+    }
+
+    fn open(path: PathBuf, server: Option<Arc<dyn Server>>) -> Self {
         let store = Self(Arc::new(Mutex::new(State {
             path: Some(path.clone()),
             book: Book::default(),
             ready: false,
             writing: false,
             revision: 0,
+            server,
+            synced: 0,
+            dirty: false,
+            syncing: false,
         })));
         let loading = store.clone();
         let read = move || {
-            let book = read_book(&path);
+            let saved = read_saved(&path);
             if let Ok(mut state) = loading.0.lock() {
                 // A file that is there but unreadable is left alone: the
-                // book stays empty and nothing is written over it.
-                match book {
-                    Ok(book) => {
-                        state.book = book;
-                        state.ready = true;
+                // book stays empty, nothing is written over it, and nothing
+                // is sent in its place.
+                match saved {
+                    Ok(saved) => {
+                        state.book = saved.book;
+                        state.synced = saved.synced;
+                        state.dirty = saved.dirty;
                     }
-                    Err(()) => state.path = None,
+                    Err(()) => {
+                        state.path = None;
+                        state.server = None;
+                    }
                 }
                 state.ready = true;
                 state.revision += 1;
             }
+            loading.sync();
         };
         if thread::Builder::new()
             .name("bookmarks-load".into())
@@ -296,6 +449,7 @@ impl Store {
         {
             if let Ok(mut state) = store.0.lock() {
                 state.path = None;
+                state.server = None;
                 state.ready = true;
             }
         }
@@ -325,6 +479,15 @@ impl Store {
         if state.book == before {
             return Some(result);
         }
+        state.dirty = state.server.is_some();
+        self.save(&mut state);
+        drop(state);
+        self.sync();
+        Some(result)
+    }
+
+    /// Writes the changed state to this computer's file.
+    fn save(&self, state: &mut State) {
         state.revision += 1;
         if !state.writing && state.path.is_some() {
             state.writing = true;
@@ -338,16 +501,123 @@ impl Store {
                 state.writing = false;
             }
         }
-        Some(result)
+    }
+
+    /// Sends what the server has not taken yet, or else takes what the
+    /// server holds. One worker at a time; a change that can't be sent is
+    /// tried again every `RETRY` while this book is open.
+    pub fn sync(&self) {
+        let Ok(mut state) = self.0.lock() else {
+            return;
+        };
+        if !state.ready || state.syncing || state.server.is_none() {
+            return;
+        }
+        state.syncing = true;
+        let book = Arc::downgrade(&self.0);
+        if thread::Builder::new()
+            .name("bookmarks-sync".into())
+            .spawn(move || sync_pending(book))
+            .is_err()
+        {
+            state.syncing = false;
+        }
+    }
+
+    fn sync_once(&self) -> Step {
+        let (server, dirty, book, synced, revision) = match self.0.lock() {
+            Ok(state) => (
+                state.server.clone(),
+                state.dirty,
+                state.book.clone(),
+                state.synced,
+                state.revision,
+            ),
+            Err(_) => return Step::Done,
+        };
+        let Some(server) = server else {
+            return self.stop_sync();
+        };
+        let mut stale = false;
+        if dirty {
+            match server.save(synced, &book) {
+                Ok(next) => {
+                    let Ok(mut state) = self.0.lock() else {
+                        return Step::Done;
+                    };
+                    state.synced = next;
+                    // A change made while this one was on its way goes next.
+                    state.dirty = state.revision != revision;
+                    self.save(&mut state);
+                    if state.dirty {
+                        return Step::Again;
+                    }
+                    state.syncing = false;
+                    return Step::Done;
+                }
+                Err(Failure::Stale) => stale = true,
+                Err(Failure::Later) => return Step::Later,
+                Err(Failure::Refused) => return self.stop_sync(),
+            }
+        }
+        let remote = match server.load() {
+            Ok(remote) => remote,
+            Err(Failure::Later) if stale => return Step::Later,
+            Err(_) => return self.stop_sync(),
+        };
+        let Ok(mut state) = self.0.lock() else {
+            return Step::Done;
+        };
+        if stale || (!state.dirty && remote.revision > state.synced) {
+            // Another computer's changes reached the server first: its book
+            // is the member's book now.
+            state.book = remote.book;
+            state.synced = remote.revision;
+            state.dirty = false;
+            self.save(&mut state);
+        } else if !state.dirty && remote.revision < state.synced {
+            // The server no longer holds the book this computer last sent.
+            state.synced = remote.revision;
+            state.dirty = true;
+            self.save(&mut state);
+        }
+        if state.dirty {
+            return Step::Again;
+        }
+        state.syncing = false;
+        Step::Done
+    }
+
+    /// Nothing waiting to be sent and no worker running.
+    #[cfg(test)]
+    fn settled(&self) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|state| state.ready && !state.dirty && !state.syncing)
+    }
+
+    fn stop_sync(&self) -> Step {
+        if let Ok(mut state) = self.0.lock() {
+            state.syncing = false;
+        }
+        Step::Done
     }
 
     fn write_pending(&self) {
         loop {
-            let (path, book, revision) = match self.0.lock() {
-                Ok(state) => (state.path.clone(), state.book.clone(), state.revision),
+            let (path, saved, revision) = match self.0.lock() {
+                Ok(state) => (
+                    state.path.clone(),
+                    Saved {
+                        book: state.book.clone(),
+                        synced: state.synced,
+                        dirty: state.dirty,
+                    },
+                    state.revision,
+                ),
                 Err(_) => return,
             };
-            if let (Some(path), Ok(bytes)) = (path, serde_json::to_vec(&book)) {
+            if let (Some(path), Ok(bytes)) = (path, serde_json::to_vec(&saved)) {
                 let _ = crate::atomic_file::write(&path, &bytes);
             }
             let Ok(mut state) = self.0.lock() else {
@@ -361,12 +631,27 @@ impl Store {
     }
 }
 
+/// Runs until the book is in line with the server, or is no longer open.
+fn sync_pending(book: Weak<Mutex<State>>) {
+    loop {
+        let Some(open) = book.upgrade() else {
+            return;
+        };
+        let step = Store(open).sync_once();
+        match step {
+            Step::Done => return,
+            Step::Again => {}
+            Step::Later => thread::sleep(RETRY),
+        }
+    }
+}
+
 /// The book in `path`: empty when there is no file yet, `Err` when the file
 /// is there but can't be used.
-fn read_book(path: &PathBuf) -> Result<Book, ()> {
+fn read_saved(path: &PathBuf) -> Result<Saved, ()> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Book::default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Saved::default()),
         Err(_) => return Err(()),
     };
     let mut bytes = Vec::new();
@@ -376,7 +661,8 @@ fn read_book(path: &PathBuf) -> Result<Book, ()> {
     if bytes.len() > MAX_BYTES {
         return Err(());
     }
-    Book::parse(&bytes).ok_or(())
+    let saved: Saved = serde_json::from_slice(&bytes).map_err(|_| ())?;
+    saved.book.within_limits().then_some(saved).ok_or(())
 }
 
 #[cfg(test)]
@@ -473,7 +759,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("brick-bookmarks-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bookmarks-1.json");
-        let store = Store::open(Some(path.clone()));
+        let store = Store::open(path.clone(), None);
         wait(|| store.ready());
         let id = store
             .change(|book| {
@@ -483,13 +769,13 @@ mod tests {
                 id
             })
             .unwrap();
-        wait(|| read_book(&path).is_ok_and(|book| book.get(id).is_some()));
-        let again = Store::open(Some(path.clone()));
+        wait(|| read_saved(&path).is_ok_and(|saved| saved.book.get(id).is_some()));
+        let again = Store::open(path.clone(), None);
         wait(|| again.ready());
         assert_eq!(again.snapshot(), store.snapshot());
         assert_eq!(again.snapshot().get(id).unwrap().lists.len(), 1);
         // Another account's file is another book.
-        let other = Store::open(Some(dir.join("bookmarks-2.json")));
+        let other = Store::open(dir.join("bookmarks-2.json"), None);
         wait(|| other.ready());
         assert!(other.snapshot().bookmarks.is_empty());
         let _ = std::fs::remove_dir_all(dir);
@@ -501,11 +787,161 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bookmarks-1.json");
         std::fs::write(&path, b"{ not json").unwrap();
-        let store = Store::open(Some(path.clone()));
+        let store = Store::open(path.clone(), None);
         wait(|| store.ready());
         store.change(|book| book.add(sample("kept in memory only", 0)));
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[derive(Default)]
+    struct Held {
+        revision: u64,
+        book: Book,
+        offline: bool,
+        saves: usize,
+    }
+
+    /// One member's book on the server: a save must name the revision held.
+    #[derive(Default)]
+    struct Fake(Mutex<Held>);
+
+    impl Server for Fake {
+        fn load(&self) -> Result<Remote, Failure> {
+            let held = self.0.lock().unwrap();
+            if held.offline {
+                return Err(Failure::Later);
+            }
+            Ok(Remote {
+                revision: held.revision,
+                book: held.book.clone(),
+            })
+        }
+
+        fn save(&self, revision: u64, book: &Book) -> Result<u64, Failure> {
+            let mut held = self.0.lock().unwrap();
+            if held.offline {
+                return Err(Failure::Later);
+            }
+            if revision != held.revision {
+                return Err(Failure::Stale);
+            }
+            held.revision += 1;
+            held.book = book.clone();
+            held.saves += 1;
+            Ok(held.revision)
+        }
+    }
+
+    fn computer(dir: &std::path::Path, name: &str, server: &Arc<Fake>) -> Store {
+        let store = Store::open(dir.join(name), Some(server.clone()));
+        wait(|| store.ready());
+        wait(|| store.settled());
+        store
+    }
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("brick-bookmarks-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn every_change_reaches_the_server_and_the_members_other_computer() {
+        let dir = scratch();
+        let server = Arc::new(Fake::default());
+        let first = computer(&dir, "first.json", &server);
+        let id = first
+            .change(|book| book.add(sample("Late defensive", 187_000)).unwrap())
+            .unwrap();
+        wait(|| first.settled());
+        let second = computer(&dir, "second.json", &server);
+        assert_eq!(second.snapshot(), first.snapshot());
+
+        second.change(|book| book.rename(id, "Renamed"));
+        second.change(|book| book.add_list("My mistakes"));
+        wait(|| second.settled());
+        first.sync();
+        wait(|| first.snapshot() == second.snapshot());
+        assert_eq!(first.snapshot().get(id).unwrap().name, "Renamed");
+
+        first.change(|book| book.remove(id));
+        wait(|| first.settled());
+        second.sync();
+        wait(|| second.snapshot().bookmarks.is_empty());
+        assert_eq!(second.snapshot().lists.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_change_made_offline_is_sent_once_the_server_answers() {
+        let dir = scratch();
+        let server = Arc::new(Fake::default());
+        let store = computer(&dir, "first.json", &server);
+        server.0.lock().unwrap().offline = true;
+        store.change(|book| book.add(sample("Offline", 1_000)));
+        std::thread::sleep(RETRY * 3);
+        assert_eq!(server.0.lock().unwrap().saves, 0);
+        // Still waiting to be sent after Brick restarts.
+        wait(|| read_saved(&dir.join("first.json")).is_ok_and(|saved| saved.dirty));
+        server.0.lock().unwrap().offline = false;
+        wait(|| server.0.lock().unwrap().book.bookmarks.len() == 1);
+        wait(|| store.settled());
+        wait(|| read_saved(&dir.join("first.json")).is_ok_and(|saved| !saved.dirty));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_first_computer_to_reach_the_server_wins() {
+        let dir = scratch();
+        let server = Arc::new(Fake::default());
+        let first = computer(&dir, "first.json", &server);
+        let second = computer(&dir, "second.json", &server);
+        server.0.lock().unwrap().offline = true;
+        second.change(|book| book.add(sample("Second", 2_000)));
+        server.0.lock().unwrap().offline = false;
+        first.change(|book| book.add(sample("First", 1_000)));
+        wait(|| first.settled());
+        wait(|| second.settled());
+        let names = |store: &Store| -> Vec<String> {
+            let book = store.snapshot();
+            book.bookmarks.iter().map(|b| b.name.clone()).collect()
+        };
+        // Whichever was taken first is what both computers now show.
+        second.sync();
+        first.sync();
+        wait(|| first.settled() && second.settled());
+        first.sync();
+        wait(|| names(&first) == names(&second));
+        assert_eq!(names(&first).len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_server_that_lost_the_book_gets_it_back() {
+        let dir = scratch();
+        let server = Arc::new(Fake::default());
+        let store = computer(&dir, "first.json", &server);
+        store.change(|book| book.add(sample("Kept", 1_000)));
+        wait(|| store.settled());
+        *server.0.lock().unwrap() = Held::default();
+        store.sync();
+        wait(|| server.0.lock().unwrap().book.bookmarks.len() == 1);
+        assert_eq!(store.snapshot().bookmarks.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_damaged_file_sends_nothing() {
+        let dir = scratch();
+        std::fs::write(dir.join("first.json"), b"{ not json").unwrap();
+        let server = Arc::new(Fake::default());
+        let store = Store::open(dir.join("first.json"), Some(server.clone()));
+        wait(|| store.ready());
+        store.change(|book| book.add(sample("memory only", 0)));
+        std::thread::sleep(RETRY * 3);
+        assert_eq!(server.0.lock().unwrap().saves, 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
