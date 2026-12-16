@@ -573,7 +573,11 @@ impl BookmarksUi {
         if let Some((revision, book)) =
             store.newer_than(self.shown.as_ref().map(|shown| shown.revision))
         {
-            let counts = book.lists.iter().map(|list| book.count_in(list.id)).collect();
+            let counts = book
+                .lists
+                .iter()
+                .map(|list| book.count_in(list.id))
+                .collect();
             self.shown = Some(Shown {
                 revision,
                 book: std::rc::Rc::new(book),
@@ -1183,9 +1187,7 @@ mod tests {
         let store = Store::in_memory();
         let mut moment = sample("", 83_600);
         moment.length_ms = 83_700;
-        let id = store
-            .change(|book| book.add(moment).unwrap())
-            .unwrap();
+        let id = store.change(|book| book.add(moment).unwrap()).unwrap();
         let read = || store.read(|book| book.get(id).cloned()).flatten().unwrap();
         // The form shows whole seconds; the bookmark keeps its exact time.
         let mut form = Editor::open(&read());
@@ -1219,7 +1221,11 @@ mod tests {
         });
         let mut page = BookmarksUi::default();
         let ctx = egui::Context::default();
-        let names = |seen: &[String]| seen.iter().filter(|text| text.starts_with("Moment ")).count();
+        let names = |seen: &[String]| {
+            seen.iter()
+                .filter(|text| text.starts_with("Moment "))
+                .count()
+        };
         // The first frame measures a row; from the next one the rest only keep their place.
         texts(&ctx, |ui| {
             page.draw(ui, &store);

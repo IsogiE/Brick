@@ -213,9 +213,7 @@ impl Bookmark {
                     .filter(|left| left.is_finite() && (0.0..=100.0).contains(left));
                 pull.friendly_players = pull.friendly_players.take().filter(|players| {
                     players.len() <= 100
-                        && players
-                            .iter()
-                            .all(|id| (1..=i32::MAX as u64).contains(id))
+                        && players.iter().all(|id| (1..=i32::MAX as u64).contains(id))
                 });
                 token(user_id, 20, |byte| byte.is_ascii_digit())
                     && matches!(provider.as_str(), "twitch" | "youtube")
@@ -461,9 +459,8 @@ impl Http {
                 Failure::Refused
             });
         }
-        let bytes =
-            crate::download::read_response(response, MAX_ANSWER_BYTES, "Bookmark request")
-                .map_err(|_| Failure::Later)?;
+        let bytes = crate::download::read_response(response, MAX_ANSWER_BYTES, "Bookmark request")
+            .map_err(|_| Failure::Later)?;
         let wire: Wire = serde_json::from_slice(&bytes).map_err(|_| Failure::Later)?;
         if wire.available == Some(false) {
             return Err(Failure::Later);
@@ -1092,7 +1089,11 @@ fn read_saved(path: &PathBuf) -> Result<Saved, Unusable> {
         return Err(Unusable::Damaged);
     }
     let mut saved: Saved = serde_json::from_slice(&bytes).map_err(|_| Unusable::Damaged)?;
-    if !saved.book.within_limits() || saved.base.as_ref().is_some_and(|base| !base.within_limits())
+    if !saved.book.within_limits()
+        || saved
+            .base
+            .as_ref()
+            .is_some_and(|base| !base.within_limits())
     {
         return Err(Unusable::Damaged);
     }
@@ -1349,8 +1350,12 @@ mod tests {
         let renamed = base.add(sample("Old name", 2_000)).unwrap();
         let removed_here = base.add(sample("Removed here", 3_000)).unwrap();
         let removed_there = base.add(sample("Removed there", 4_000)).unwrap();
-        let edited_here = base.add(sample("Removed there, moved here", 5_000)).unwrap();
-        let listed = base.add(sample("Removed here, in a list deleted there", 6_000)).unwrap();
+        let edited_here = base
+            .add(sample("Removed there, moved here", 5_000))
+            .unwrap();
+        let listed = base
+            .add(sample("Removed here, in a list deleted there", 6_000))
+            .unwrap();
         base.set_in_list(listed, gone, true);
 
         let mut here = base.clone();
@@ -1602,7 +1607,10 @@ mod tests {
         server.0.lock().unwrap().offline = false;
         store.sync();
         wait(|| store.settled());
-        assert_eq!(named(&store.snapshot()), vec![("Renamed since".to_string(), 1_000)]);
+        assert_eq!(
+            named(&store.snapshot()),
+            vec![("Renamed since".to_string(), 1_000)]
+        );
         assert!(server.0.lock().unwrap().book.same(&store.snapshot()));
         let _ = std::fs::remove_dir_all(dir);
     }

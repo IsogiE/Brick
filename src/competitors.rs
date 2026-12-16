@@ -633,6 +633,16 @@ fn youtube_channel(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// An @handle as the server takes one.
+fn youtube_handle(handle: &str) -> bool {
+    handle.strip_prefix('@').is_some_and(|name| {
+        (3..=30).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    })
+}
+
 /// "Tarren Mill" -> "tarren-mill", as Raider.IO writes realms.
 pub fn realm_slug(realm: &str) -> String {
     realm
@@ -663,6 +673,32 @@ pub enum Lookup {
     Twitch(String),
     /// A channel id (UC…) or an @handle.
     Youtube(String),
+}
+
+impl Lookup {
+    /// Whether the server takes this check. It refuses what can name no
+    /// guild or channel (the same rules as its own), so Brick doesn't ask.
+    pub fn askable(&self) -> bool {
+        match self {
+            Lookup::Guild {
+                region,
+                realm,
+                guild,
+            } => {
+                REGIONS.contains(&region.as_str())
+                    && (1..=64).contains(&realm.len())
+                    && realm
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    && (1..=40).contains(&guild.encode_utf16().count())
+                    && !guild.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}')
+            }
+            Lookup::Twitch(login) => {
+                twitch_login(login) && !login.bytes().any(|b| b.is_ascii_uppercase())
+            }
+            Lookup::Youtube(channel) => youtube_channel(channel) || youtube_handle(channel),
+        }
+    }
 }
 
 /// Asks the server whether a guild or channel exists. `None` means it doesn't.
@@ -735,6 +771,12 @@ pub fn youtube_from(text: &str) -> String {
     }
     if let Some(handle) = tail("/@") {
         return format!("@{handle}");
+    }
+    // A plain name is a handle. YouTube's own API takes one with or without
+    // the "@" (channels.list, forHandle); Brick's server asks for it.
+    let handle = format!("@{}", text.trim_start_matches('@'));
+    if youtube_handle(&handle) && !youtube_channel(text) {
+        return handle;
     }
     text.to_owned()
 }
@@ -1152,5 +1194,33 @@ mod tests {
             youtube_from("UCANKeVhjyPq-BihWPg_k9Hw"),
             "UCANKeVhjyPq-BihWPg_k9Hw"
         );
+        // A plain name is the channel's handle.
+        assert_eq!(youtube_from("TeamLiquidMMO"), "@TeamLiquidMMO");
+        assert_eq!(youtube_from(" @TeamLiquidMMO "), "@TeamLiquidMMO");
+        assert_eq!(youtube_from("@TeamLiquidMMO"), "@TeamLiquidMMO");
+        // What is no handle stays as typed, for the officer to fix.
+        assert_eq!(youtube_from("youtube.com/c/Liquid"), "youtube.com/c/Liquid");
+        assert_eq!(youtube_from("ab"), "ab");
+    }
+
+    #[test]
+    fn only_what_the_server_takes_is_asked() {
+        let guild = |region: &str, realm: &str, guild: &str| Lookup::Guild {
+            region: region.into(),
+            realm: realm.into(),
+            guild: guild.into(),
+        };
+        assert!(guild("us", "illidan", "Liquid").askable());
+        assert!(guild("eu", "tarren-mill", "Echo Esports").askable());
+        assert!(!guild("eu", "Tarren Mill", "Echo").askable());
+        assert!(!guild("xx", "illidan", "Liquid").askable());
+        assert!(!guild("us", "illidan", &"a".repeat(41)).askable());
+        assert!(Lookup::Twitch("echo_esports".into()).askable());
+        assert!(!Lookup::Twitch("Echo_Esports".into()).askable());
+        assert!(!Lookup::Twitch("twitch.tv/".into()).askable());
+        assert!(Lookup::Youtube("@TeamLiquidMMO".into()).askable());
+        assert!(Lookup::Youtube("UCANKeVhjyPq-BihWPg_k9Hw".into()).askable());
+        assert!(!Lookup::Youtube("TeamLiquidMMO".into()).askable());
+        assert!(!Lookup::Youtube("youtube.com/c/Liquid".into()).askable());
     }
 }
