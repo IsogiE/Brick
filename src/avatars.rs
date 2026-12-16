@@ -35,6 +35,9 @@ enum Slot {
 #[derive(Default)]
 struct Store {
     slots: HashMap<String, Slot>,
+    /// The frame each picture was last asked for. When the slots are full the
+    /// one asked for longest ago makes room, as in a least-recently-used cache.
+    asked: HashMap<String, u64>,
     /// Links that are not Discord CDN pictures, so each is parsed only once.
     /// Every link with a slot was accepted before it got one.
     rejected: HashSet<String>,
@@ -105,7 +108,11 @@ fn texture(ctx: &egui::Context, link: &str) -> Option<egui::TextureId> {
         data.get_temp_mut_or_default::<Shared>(egui::Id::new(STORE_ID))
             .clone()
     });
+    let frame = ctx.cumulative_frame_nr();
     let mut guard = store.lock().ok()?;
+    if let Some(asked) = guard.asked.get_mut(link) {
+        *asked = frame;
+    }
     match guard.slots.get(link) {
         Some(Slot::Ready(texture)) => return Some(texture.id()),
         Some(Slot::Loading | Slot::Failed) => return None,
@@ -132,8 +139,8 @@ fn texture(ctx: &egui::Context, link: &str) -> Option<egui::TextureId> {
         guard.rejected.insert(link.to_owned());
         return None;
     }
-    if guard.slots.len() >= MAX_LINKS {
-        guard.slots.clear();
+    if !make_room(&mut guard, frame) {
+        return None;
     }
     let queue = match &guard.queue {
         Some(queue) => queue.clone(),
@@ -148,8 +155,34 @@ fn texture(ctx: &egui::Context, link: &str) -> Option<egui::TextureId> {
     guard.disk.pending.fetch_add(1, Ordering::SeqCst);
     if queue.send(link.to_owned()).is_ok() {
         guard.slots.insert(link.to_owned(), Slot::Loading);
+        guard.asked.insert(link.to_owned(), frame);
     }
     None
+}
+
+/// Whether one more picture fits. With every slot taken, the picture asked
+/// for longest ago is dropped and the rest stay loaded. One asked for in this
+/// frame is on screen now and one still loading comes back when its worker
+/// answers, so neither is dropped: with more pictures on screen than slots,
+/// the ones that do not fit show initials.
+fn make_room(store: &mut Store, frame: u64) -> bool {
+    if store.slots.len() < MAX_LINKS {
+        return true;
+    }
+    let oldest = store
+        .slots
+        .iter()
+        .filter(|(_, slot)| !matches!(slot, Slot::Loading))
+        .map(|(link, _)| (store.asked.get(link).copied().unwrap_or(0), link))
+        .filter(|(asked, _)| *asked < frame)
+        .min()
+        .map(|(_, link)| link.clone());
+    let Some(oldest) = oldest else {
+        return false;
+    };
+    store.slots.remove(&oldest);
+    store.asked.remove(&oldest);
+    true
 }
 
 fn start_workers(ctx: egui::Context, store: Shared, disk: Arc<Disk>) -> mpsc::Sender<String> {
@@ -382,6 +415,47 @@ mod tests {
         let store = store.lock().unwrap();
         assert_eq!(store.rejected.len(), 2);
         assert!(store.queue.is_none());
+    }
+
+    #[test]
+    fn a_full_cache_drops_the_picture_asked_for_longest_ago_and_keeps_the_rest() {
+        let link = |n: usize| format!("https://cdn.discordapp.com/avatars/{n}/a.png");
+        let mut store = Store::default();
+        for n in 0..MAX_LINKS {
+            store.slots.insert(link(n), Slot::Failed);
+            // Picture 7 was last on screen in frame 1, the others in frame 2 or later.
+            store
+                .asked
+                .insert(link(n), if n == 7 { 1 } else { 2 + n as u64 });
+        }
+        assert!(make_room(&mut store, 1000));
+        assert_eq!(store.slots.len(), MAX_LINKS - 1);
+        assert!(!store.slots.contains_key(&link(7)) && !store.asked.contains_key(&link(7)));
+        // There is room now, so nothing else goes.
+        assert!(make_room(&mut store, 1000));
+        assert_eq!(store.slots.len(), MAX_LINKS - 1);
+
+        // A picture still loading is not dropped: its worker would bring it back.
+        store.slots.insert(link(7), Slot::Loading);
+        store.asked.insert(link(7), 0);
+        assert!(make_room(&mut store, 1000));
+        assert!(store.slots.contains_key(&link(7)) && !store.slots.contains_key(&link(0)));
+    }
+
+    #[test]
+    fn pictures_on_screen_this_frame_are_not_dropped_for_one_more() {
+        let link = |n: usize| format!("https://cdn.discordapp.com/avatars/{n}/a.png");
+        let mut store = Store::default();
+        for n in 0..MAX_LINKS {
+            store.slots.insert(link(n), Slot::Failed);
+            store.asked.insert(link(n), 5);
+        }
+        // All of them were asked for in frame 5: one more does not fit.
+        assert!(!make_room(&mut store, 5));
+        assert_eq!(store.slots.len(), MAX_LINKS);
+        // A frame later they can make room again.
+        assert!(make_room(&mut store, 6));
+        assert_eq!(store.slots.len(), MAX_LINKS - 1);
     }
 
     fn seen(disk: &Disk, link: &str, bytes: &[u8]) {

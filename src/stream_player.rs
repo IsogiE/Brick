@@ -222,6 +222,9 @@ pub struct StreamPlayer {
     pending_seek: Option<(f64, bool, Instant)>,
     pending_playback: Option<(bool, Instant)>,
     command_retried: bool,
+    /// How many commands were asked of this player.
+    #[cfg(test)]
+    asked: Cell<usize>,
     #[cfg(test)]
     capture: capture::Controller,
     fullscreen: fullscreen::Controller,
@@ -523,6 +526,8 @@ impl StreamPlayer {
             pending_playback: initial_seek.map(|_| (!paused, created)),
             command_retried: false,
             #[cfg(test)]
+            asked: Cell::new(0),
+            #[cfg(test)]
             capture: capture::Controller::default(),
             fullscreen: fullscreen::Controller::new(ctx),
             #[cfg(target_os = "linux")]
@@ -812,6 +817,52 @@ impl StreamPlayer {
         self.fullscreen.active()
     }
 
+    /// Hidden, loaded, and nothing asked of it that the page has not yet
+    /// confirmed: its Pause has been seen in the page's own state. Until then
+    /// a parked player is still being served at the visible player's pace.
+    pub fn resting(&self) -> bool {
+        !self.visible.get()
+            && self.loaded.load(Ordering::Relaxed)
+            && self.queued_command.is_none()
+            && self.pending_playback.is_none()
+            && self.pending_seek.is_none()
+    }
+
+    /// A hidden player that may be heard: its Pause is not confirmed by the
+    /// page after the time a command gets before Brick calls it ignored
+    /// (`COMMAND_RETRY_AFTER`), or its page has started to play again by
+    /// itself. A hidden player is never sent a command twice
+    /// (`recover_pending_command`), so whoever keeps it hidden closes it.
+    pub fn may_be_heard(&self) -> bool {
+        if self.visible.get() {
+            return false;
+        }
+        match self.pending_playback {
+            Some((_, requested)) => requested.elapsed() >= COMMAND_RETRY_AFTER,
+            None => {
+                let state = self.playback_state();
+                state.playing && state.is_fresh()
+            }
+        }
+    }
+
+    /// Whether this player may stay open, hidden, while the member is on
+    /// another tab of Brick. Before its Pause is sent the page must be ready
+    /// and nothing else may be asked of it that it has not confirmed: a Pause
+    /// sent into a page that is still starting, seeking or changing playback
+    /// can be lost. Afterwards it must not be heard. The caller closes a
+    /// player that may not stay, as leaving the tab closed every player before.
+    pub fn may_stay_hidden(&self, paused_already: bool) -> bool {
+        if paused_already {
+            self.queued_command.is_none() && !self.may_be_heard()
+        } else {
+            self.playback_state().ready
+                && self.queued_command.is_none()
+                && self.pending_playback.is_none()
+                && self.pending_seek.is_none()
+        }
+    }
+
     #[cfg(test)]
     pub fn enter_fullscreen(&self) {
         if self.visible.get() {
@@ -955,6 +1006,8 @@ impl StreamPlayer {
     }
     pub fn command(&mut self, command: PlaybackCommand) -> Result<(), String> {
         let call = playback_call(command)?;
+        #[cfg(test)]
+        self.asked.set(self.asked.get() + 1);
         let webview = self.webview.as_ref().ok_or("The player has closed.")?;
         #[cfg(test)]
         self.capture.cancel();
@@ -2000,7 +2053,12 @@ fn allowed_provider_frame(value: &str) -> bool {
 /// Call while a player is open, alongside a roughly 30 Hz egui repaint. This does
 /// not initialize GTK and never waits for an event; dropping StreamPlayer removes
 /// the child and ends its media session.
-pub fn pump_events() {
+///
+/// Returns whether GTK still had events waiting when the frame's share was
+/// used up. A caller that repaints less often than 30 Hz (see
+/// `StreamPlayer::resting`) asks for the next frame early then, so the queue
+/// never grows between slow frames.
+pub fn pump_events() -> bool {
     #[cfg(target_os = "linux")]
     if gtk::is_initialized_main_thread() {
         let started = std::time::Instant::now();
@@ -2010,7 +2068,9 @@ pub fn pump_events() {
             }
             gtk::main_iteration_do(false);
         }
+        return gtk::events_pending();
     }
+    false
 }
 
 #[cfg(test)]
@@ -2667,6 +2727,7 @@ mod tests {
                 pending_seek: None,
                 pending_playback: None,
                 command_retried: false,
+                asked: Cell::new(0),
                 capture: capture::Controller::default(),
                 fullscreen: fullscreen::Controller::new(&egui::Context::default()),
                 preferences: Some(bridge),
@@ -2732,40 +2793,82 @@ mod tests {
         server.join().unwrap();
     }
 
+    impl StreamPlayer {
+        /// A player with no browser view, for tests of what Brick does with
+        /// one. Nothing reaches a page: `command` and `set_visible` do nothing.
+        pub(crate) fn detached() -> Self {
+            StreamPlayer {
+                _cache_usage: crate::cache_maintenance::PlayerLease::new(),
+                webview: None,
+                _provider_sessions: Rc::new(ProviderSessions::default()),
+                provider_context: None,
+                #[cfg(target_os = "windows")]
+                _web_context: wry::WebContext::default(),
+                #[cfg(target_os = "windows")]
+                _provider_registration: None,
+                allowed_url: Arc::new(Mutex::new(String::new())),
+                #[cfg(target_os = "windows")]
+                bearer_tokens: Arc::new(Mutex::new(Vec::new())),
+                preferences: None,
+                playback_state: Arc::new(Mutex::new(PlaybackState::default())),
+                last_state_poll: None,
+                state_pending: Arc::new(AtomicBool::new(false)),
+                queued_command: Some(PlaybackCommand::Play),
+                ready_since: None,
+                pending_seek: None,
+                pending_playback: None,
+                command_retried: false,
+                asked: Cell::new(0),
+                capture: capture::Controller::default(),
+                fullscreen: fullscreen::Controller::new(&egui::Context::default()),
+                #[cfg(target_os = "linux")]
+                preference_handler: None,
+                bounds: [0; 4],
+                visible: Cell::new(true),
+                occlusion: occlusion::Controller::default(),
+                loaded: Arc::new(AtomicBool::new(false)),
+                created: Instant::now() - WRAPPER_LOAD_TIMEOUT,
+                failure: Arc::new(Mutex::new(None)),
+            }
+        }
+
+        /// One that the next stream can be loaded into (`can_reuse_for_replay`).
+        pub(crate) fn reusable() -> Self {
+            let mut player = Self::detached();
+            let address = "https://brick.invalid/player/twitch";
+            player.preferences = Some(PreferenceBridge::new(address, Preferences::in_memory()));
+            *player.allowed_url.lock().unwrap() = address.into();
+            player
+        }
+
+        /// What the page last reported, read just now. Without a view nothing
+        /// hides this player, so the test says whether it is shown.
+        pub(crate) fn report(&mut self, visible: bool, ready: bool, playing: bool) {
+            self.visible.set(visible);
+            self.loaded.store(true, Ordering::Relaxed);
+            self.queued_command = None;
+            let mut state = self.playback_state.lock().unwrap();
+            state.ready = ready;
+            state.playing = playing;
+            state.mark_polled_now();
+        }
+
+        /// A Pause went out `ago` and the page has not confirmed it.
+        pub(crate) fn pause_unconfirmed_for(&mut self, ago: Duration) {
+            self.pending_playback = Some((false, Instant::now() - ago));
+        }
+
+        /// How many commands Brick has asked of this player.
+        pub(crate) fn asked(&self) -> usize {
+            self.asked.get()
+        }
+
+        pub(crate) const PAUSE_GRACE: Duration = COMMAND_RETRY_AFTER;
+    }
+
     #[test]
     fn load_timeout_does_not_interrupt_a_loaded_player() {
-        let mut player = StreamPlayer {
-            _cache_usage: crate::cache_maintenance::PlayerLease::new(),
-            webview: None,
-            _provider_sessions: Rc::new(ProviderSessions::default()),
-            provider_context: None,
-            #[cfg(target_os = "windows")]
-            _web_context: wry::WebContext::default(),
-            #[cfg(target_os = "windows")]
-            _provider_registration: None,
-            allowed_url: Arc::new(Mutex::new(String::new())),
-            #[cfg(target_os = "windows")]
-            bearer_tokens: Arc::new(Mutex::new(Vec::new())),
-            preferences: None,
-            playback_state: Arc::new(Mutex::new(PlaybackState::default())),
-            last_state_poll: None,
-            state_pending: Arc::new(AtomicBool::new(false)),
-            queued_command: Some(PlaybackCommand::Play),
-            ready_since: None,
-            pending_seek: None,
-            pending_playback: None,
-            command_retried: false,
-            capture: capture::Controller::default(),
-            fullscreen: fullscreen::Controller::new(&egui::Context::default()),
-            #[cfg(target_os = "linux")]
-            preference_handler: None,
-            bounds: [0; 4],
-            visible: Cell::new(true),
-            occlusion: occlusion::Controller::default(),
-            loaded: Arc::new(AtomicBool::new(false)),
-            created: Instant::now() - WRAPPER_LOAD_TIMEOUT,
-            failure: Arc::new(Mutex::new(None)),
-        };
+        let mut player = StreamPlayer::detached();
         assert!(player.failure().unwrap().contains("too long"));
         player.loaded.store(true, Ordering::Relaxed);
         assert!(player.failure().is_none());
@@ -2807,6 +2910,68 @@ mod tests {
             123.5,
             "Never fabricate a successful seek"
         );
+        // Nothing is asked of it now. Hidden, it rests; anything asked of
+        // it that the page has not confirmed keeps it served at full pace.
+        assert!(!player.resting(), "A visible player is never resting");
+        player.visible.set(false);
+        assert!(player.resting());
+        player.pending_playback = Some((false, Instant::now()));
+        assert!(!player.resting(), "Its Pause is not confirmed yet");
+        player.pending_playback = None;
+        player.queued_command = Some(PlaybackCommand::Pause);
+        assert!(!player.resting(), "Its Pause waits for the page");
+        player.queued_command = None;
+        player.pending_seek = Some((300.0, false, Instant::now()));
+        assert!(!player.resting());
+        player.pending_seek = None;
+        player.loaded.store(false, Ordering::Relaxed);
+        assert!(!player.resting(), "Its page is still loading");
+        player.loaded.store(true, Ordering::Relaxed);
+        player.visible.set(true);
+        // Kept hidden for another tab only while its page is quiet.
+        assert!(!player.may_be_heard(), "A visible player is the member's");
+        assert!(player.may_stay_hidden(false), "Ready, nothing asked of it");
+        player.pending_seek = Some((300.0, true, Instant::now()));
+        assert!(!player.may_stay_hidden(false), "Still seeking");
+        player.pending_seek = None;
+        player.pending_playback = Some((true, Instant::now()));
+        assert!(!player.may_stay_hidden(false), "Its Play is not confirmed");
+        player.pending_playback = None;
+        player.queued_command = Some(PlaybackCommand::Play);
+        assert!(!player.may_stay_hidden(false), "Its page is still starting");
+        player.queued_command = None;
+        player.playback_state.lock().unwrap().ready = false;
+        assert!(!player.may_stay_hidden(false), "Not ready to take a Pause");
+        player.playback_state.lock().unwrap().ready = true;
+
+        player.visible.set(false);
+        player.pending_playback = Some((false, Instant::now()));
+        player.playback_state.lock().unwrap().playing = true;
+        player.playback_state.lock().unwrap().mark_polled_now();
+        assert!(
+            !player.may_be_heard() && player.may_stay_hidden(true),
+            "Its Pause still has the time every command gets"
+        );
+        player.pending_playback = Some((false, Instant::now() - COMMAND_RETRY_AFTER));
+        assert!(player.may_be_heard() && !player.may_stay_hidden(true));
+        player.playback_state.lock().unwrap().playing = false;
+        assert!(
+            player.may_be_heard(),
+            "Unconfirmed is not quiet, whatever the page last said"
+        );
+        player.pending_playback = None;
+        assert!(!player.may_be_heard() && player.may_stay_hidden(true));
+        player.playback_state.lock().unwrap().playing = true;
+        assert!(player.may_be_heard(), "It started again by itself");
+        player.playback_state.lock().unwrap().playing = false;
+        player.queued_command = Some(PlaybackCommand::Pause);
+        assert!(
+            !player.may_stay_hidden(true),
+            "Its Pause waits for a page that is still opening"
+        );
+        player.queued_command = None;
+        player.playback_state.lock().unwrap().ready = true;
+        player.visible.set(true);
         player.state_pending.store(true, Ordering::Relaxed);
         player.last_state_poll = Some(Instant::now() - Duration::from_secs(3));
         assert!(

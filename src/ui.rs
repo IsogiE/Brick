@@ -75,6 +75,11 @@ pub struct BrickApp {
     last_roster_refresh: Instant,
     roster_notice: Option<String>,
     erasure: crate::account_erasure_ui::ErasureUi,
+    /// Linux keeps the saved sign-in in the desktop keyring, and a keyring
+    /// that is slow or waiting to be unlocked would hold up the first frame.
+    /// A worker reads it and the window shows "Checking Discord" until it has.
+    #[cfg(target_os = "linux")]
+    saved_session_rx: Option<mpsc::Receiver<Result<SessionStatus, String>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -141,16 +146,25 @@ impl BrickApp {
         let show_request_rx = spawn_show_request_wake(&cc.egui_ctx);
 
         let erasure = crate::account_erasure_ui::ErasureUi::new();
-        let auth_state = match if erasure.blocks_normal_use() {
-            Ok(SessionStatus::SignedOut)
+        #[cfg(target_os = "linux")]
+        let mut saved_session_rx = None;
+        let auth_state = if erasure.blocks_normal_use() {
+            AuthUiState::SignedOut
         } else {
-            discord_auth::saved_session_status()
-        } {
-            Ok(SessionStatus::ConfigMissing(error)) => AuthUiState::ConfigMissing(error),
-            Ok(SessionStatus::SignedOut) => AuthUiState::SignedOut,
-            Ok(SessionStatus::NeedsRefresh) => AuthUiState::Refreshing,
-            Ok(SessionStatus::Authorized(user)) => AuthUiState::Authorized(user),
-            Err(error) => AuthUiState::Denied(error),
+            #[cfg(target_os = "linux")]
+            let saved = {
+                let (tx, rx) = mpsc::channel();
+                let ctx = cc.egui_ctx.clone();
+                thread::spawn(move || {
+                    let _ = tx.send(discord_auth::saved_session_status());
+                    ctx.request_repaint();
+                });
+                saved_session_rx = Some(rx);
+                AuthUiState::Refreshing
+            };
+            #[cfg(not(target_os = "linux"))]
+            let saved = saved_auth_state(discord_auth::saved_session_status());
+            saved
         };
         let now = Instant::now();
         if let AuthUiState::Authorized(user) = &auth_state {
@@ -203,13 +217,15 @@ impl BrickApp {
                 .unwrap_or(now),
             roster_notice: None,
             erasure,
+            #[cfg(target_os = "linux")]
+            saved_session_rx,
         };
 
         if let AuthUiState::Authorized(user) = &app.auth_state {
             app.streams.bind_provider_account(&user.user_id);
             app.streams.bind_bookmarks(&user.user_id, &user.guild_id);
         }
-        if matches!(app.auth_state, AuthUiState::Refreshing) {
+        if matches!(app.auth_state, AuthUiState::Refreshing) && !app.reading_saved_session() {
             app.start_auth_refresh();
         }
         app.start_app_update_check();
@@ -221,6 +237,44 @@ impl BrickApp {
             }
         }
         app
+    }
+
+    /// Whether the saved sign-in is still being read (Linux only).
+    fn reading_saved_session(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        let reading = self.saved_session_rx.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let reading = false;
+        reading
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_saved_session(&mut self) {
+        let Some(rx) = &self.saved_session_rx else {
+            return;
+        };
+        let status = match rx.try_recv() {
+            Ok(status) => status,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("Discord login stopped unexpectedly.".to_string())
+            }
+        };
+        self.saved_session_rx = None;
+        // From here on as `new` does on the other systems, where the saved
+        // sign-in is read before the first frame.
+        self.auth_state = saved_auth_state(status);
+        match &self.auth_state {
+            AuthUiState::Authorized(user) => {
+                let (user_id, guild_id) = (user.user_id.clone(), user.guild_id.clone());
+                crate::guild::activate(&guild_id, &user_id);
+                self.streams.bind_provider_account(&user_id);
+                self.streams.bind_bookmarks(&user_id, &guild_id);
+                self.refresh_view_and_sync(true);
+            }
+            AuthUiState::Refreshing => self.start_auth_refresh(),
+            _ => (),
+        }
     }
 
     fn refresh_view(&mut self) {
@@ -408,6 +462,7 @@ impl BrickApp {
         let renewing = (matches!(self.auth_state, AuthUiState::Refreshing)
             && self.auth_rx.is_some())
             || matches!(self.auth_state, AuthUiState::Retrying);
+        self.streams.set_away(self.away_from_streams());
         if renewing || (self.auth_state.is_authorized() && self.guild_switching) {
             self.streams.tick_guild_switch(ctx);
             false
@@ -418,6 +473,17 @@ impl BrickApp {
                 self.window_visible && self.active_tab == MainTab::Streams,
             )
         }
+    }
+
+    /// The member is using Brick on another tab. A player on the Streams tab
+    /// rests then; anything else that takes the tab away (the window hidden
+    /// to the tray, a guild switch, lost access, sign-out) closes it.
+    fn away_from_streams(&self) -> bool {
+        self.auth_state.is_authorized()
+            && !self.guild_switching
+            && !self.guild_access_lost
+            && self.window_visible
+            && self.active_tab != MainTab::Streams
     }
 
     fn poll_auth(&mut self) {
@@ -1911,6 +1977,8 @@ impl eframe::App for BrickApp {
             ctx.request_repaint_after(Duration::from_secs(IDLE_REPAINT_MAX_SECS));
             return;
         }
+        #[cfg(target_os = "linux")]
+        self.poll_saved_session();
         self.poll_auth();
         self.poll_view();
         self.poll_guilds();
@@ -2018,6 +2086,7 @@ impl eframe::App for BrickApp {
             self.auth_state.is_authorized() && !self.guild_switching && !self.guild_access_lost,
             self.window_visible && !self.confirm_logout && !self.erasure.modal_open(),
         );
+        self.streams.set_away(self.away_from_streams());
         if self.streams.update_player(
             frame,
             &ctx,
@@ -2678,6 +2747,16 @@ fn duration_label(seconds: u64) -> String {
     }
 }
 
+fn saved_auth_state(status: Result<SessionStatus, String>) -> AuthUiState {
+    match status {
+        Ok(SessionStatus::ConfigMissing(error)) => AuthUiState::ConfigMissing(error),
+        Ok(SessionStatus::SignedOut) => AuthUiState::SignedOut,
+        Ok(SessionStatus::NeedsRefresh) => AuthUiState::Refreshing,
+        Ok(SessionStatus::Authorized(user)) => AuthUiState::Authorized(user),
+        Err(error) => AuthUiState::Denied(error),
+    }
+}
+
 fn login_content_height(state: &AuthUiState) -> f32 {
     let base = 52.0 + 18.0 + 30.0 + 6.0 + 20.0 + 24.0 + 46.0;
     if matches!(state, AuthUiState::Checking | AuthUiState::Refreshing) {
@@ -2990,9 +3069,72 @@ pub(crate) mod tests {
             last_roster_refresh: now,
             roster_notice: None,
             erasure: crate::account_erasure_ui::ErasureUi::default(),
+            #[cfg(target_os = "linux")]
+            saved_session_rx: None,
         };
         app.streams.bind_provider_account("test");
         app
+    }
+
+    #[test]
+    fn a_player_rests_only_while_brick_is_in_use_on_another_tab() {
+        let mut app = app();
+        app.active_tab = MainTab::Guild;
+        assert!(app.away_from_streams());
+        // On the Streams tab the player is in use, not resting.
+        app.active_tab = MainTab::Streams;
+        assert!(!app.away_from_streams());
+        app.active_tab = MainTab::Guild;
+        // Hidden to the tray, switching guild or without access it closes.
+        app.window_visible = false;
+        assert!(!app.away_from_streams());
+        app.window_visible = true;
+        app.guild_switching = true;
+        assert!(!app.away_from_streams());
+        app.guild_switching = false;
+        app.guild_access_lost = true;
+        assert!(!app.away_from_streams());
+        app.guild_access_lost = false;
+        app.auth_state = AuthUiState::SignedOut;
+        assert!(!app.away_from_streams());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_window_shows_checking_until_the_saved_sign_in_is_read() {
+        let mut app = app();
+        app.streams = StreamsUi::default();
+        app.auth_state = AuthUiState::Refreshing;
+        let (tx, rx) = mpsc::channel();
+        app.saved_session_rx = Some(rx);
+        // Still being read: nothing changes, and no renewal is started for it.
+        app.poll_saved_session();
+        assert!(matches!(app.auth_state, AuthUiState::Refreshing));
+        assert!(app.reading_saved_session() && app.auth_rx.is_none());
+        assert_eq!(login_copy(&app.auth_state).0, "Checking Discord");
+
+        tx.send(Ok(SessionStatus::SignedOut)).unwrap();
+        app.poll_saved_session();
+        assert!(matches!(app.auth_state, AuthUiState::SignedOut));
+        assert!(!app.reading_saved_session());
+
+        // A keyring that could not be read says so, as it did at start-up.
+        let (tx, rx) = mpsc::channel();
+        app.saved_session_rx = Some(rx);
+        tx.send(Err("Unlock your keyring".into())).unwrap();
+        app.poll_saved_session();
+        assert!(
+            matches!(&app.auth_state, AuthUiState::Denied(error) if error == "Unlock your keyring")
+        );
+
+        // A reader that stopped without an answer does not leave the window waiting.
+        let (tx, rx) = mpsc::channel::<Result<SessionStatus, String>>();
+        app.saved_session_rx = Some(rx);
+        app.auth_state = AuthUiState::Refreshing;
+        drop(tx);
+        app.poll_saved_session();
+        assert!(matches!(app.auth_state, AuthUiState::Denied(_)));
+        assert!(!app.reading_saved_session());
     }
 
     #[test]

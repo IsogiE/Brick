@@ -24,6 +24,8 @@ fn record_provider_window_result(result: Result<(), String>) {
 }
 
 const REFRESH: Duration = Duration::from_secs(5);
+/// How long a player may take to open before Brick tries again.
+const PREPARATION_LIMIT: Duration = Duration::from_secs(30);
 const MAX_STALE: Duration = Duration::from_secs(90);
 const MUTED: Color32 = Color32::from_rgb(159, 169, 184);
 const LIVE: Color32 = Color32::from_rgb(69, 211, 127);
@@ -101,6 +103,8 @@ pub struct StreamsUi {
     player_retries: u8,
     player_retry_at: Option<Instant>,
     player_rect: Option<egui::Rect>,
+    /// Brick's window shows another tab (see `set_away`).
+    away: bool,
     player_error: Option<String>,
     notice: Option<String>,
     notice_provider: Option<Provider>,
@@ -167,6 +171,7 @@ impl Default for StreamsUi {
             player_retries: 0,
             player_retry_at: None,
             player_rect: None,
+            away: false,
             player_error: None,
             notice: None,
             notice_provider: None,
@@ -370,6 +375,12 @@ impl StreamsUi {
         let _ = ctx;
     }
 
+    /// Whether Brick's window shows another tab. The players then rest
+    /// (`rest_player`) and do not close as they do when the window is hidden.
+    pub(crate) fn set_away(&mut self, away: bool) {
+        self.away = away;
+    }
+
     pub fn stop_player(&mut self) {
         self.comparison = None;
         self.review.set_comparing(false);
@@ -404,6 +415,40 @@ impl StreamsUi {
         } else {
             self.player = None;
             self.player_switch_pending = false;
+        }
+        self.player_work = None;
+        self.player_preparing_since = None;
+        self.player_attempted = false;
+        self.player_retries = 0;
+        self.player_retry_at = None;
+        self.player_rect = None;
+    }
+
+    /// The member opened another tab of Brick. As inside this tab, a player
+    /// that can be reused is paused and hidden and its browser view serves the
+    /// stream they come back to (see `park_player`); only the stream itself is
+    /// asked for again. The view stays in memory until Brick's window is
+    /// hidden, which closes it as before. Called every frame they are away.
+    fn rest_player(&mut self) {
+        // Kept only while its page is quiet (`may_stay_hidden`). Any other
+        // player is closed, as leaving this tab closed every player before.
+        let keep = self.player.as_ref().is_some_and(|player| {
+            player.can_reuse_for_replay() && player.may_stay_hidden(self.player_switch_pending)
+        });
+        if !keep {
+            self.stop_player();
+            return;
+        }
+        if !self.player_switch_pending {
+            self.park_player();
+            return;
+        }
+        // Parked already. Forget what was started for the stream on screen,
+        // as `park_player` does, without sending Pause again every frame.
+        self.comparison = None;
+        self.review.set_comparing(false);
+        if let Some(player) = &self.player {
+            player.set_visible(false);
         }
         self.player_work = None;
         self.player_preparing_since = None;
@@ -451,7 +496,7 @@ impl StreamsUi {
 
     fn preparation_expired(&mut self, now: Instant) -> bool {
         let started = self.player_preparing_since.get_or_insert(now);
-        now.saturating_duration_since(*started) >= Duration::from_secs(30)
+        now.saturating_duration_since(*started) >= PREPARATION_LIMIT
     }
 
     fn finish_recording_review(&mut self) {
@@ -477,8 +522,16 @@ impl StreamsUi {
             return false;
         }
         if !active {
-            self.stop_player();
-            self.competitors.stop();
+            if self.away {
+                self.rest_player();
+            } else {
+                self.stop_player();
+            }
+            if self.away && self.competitors_open {
+                self.competitors.rest(ctx);
+            } else {
+                self.competitors.stop();
+            }
         }
         if active && self.competitors_open {
             self.competitors.tick(ctx);
@@ -709,7 +762,11 @@ impl StreamsUi {
                         .observe_provider_playback(&player.playback_state());
                 }
             }
-            crate::stream_player::pump_events();
+            if crate::stream_player::pump_events() {
+                // More was waiting than one frame takes: come back at the
+                // visible player's pace, also while this one rests.
+                ctx.request_repaint_after(Duration::from_millis(33));
+            }
         }
         if let Some(error) = self.player.as_ref().and_then(StreamPlayer::failure) {
             self.recover_player(error);
@@ -737,13 +794,16 @@ impl StreamsUi {
     pub fn repaint_after(&self, active: bool) -> Duration {
         // On Linux the frame loop is what runs GTK for the player's WebKit
         // view (`pump_events`, at most eight events a frame) and what times
-        // `poll_playback`'s queued commands, retries and seek checks. A player
-        // parked for another tab is hidden and paused but still depends on
-        // both: its Pause only reaches the page through that pump, and the
-        // page's scripts keep reporting to it. So it keeps this cadence too;
-        // slowing it down needs the player to say when it is idle.
+        // `poll_playback`'s queued commands, retries and seek checks. A parked
+        // player depends on both until its Pause has reached the page and the
+        // page has reported it paused; `resting` says when that is so. From
+        // then on it is served at the pace hidden players are polled at on
+        // every system (below), and `tick` asks for an earlier frame whenever
+        // the pump leaves events waiting.
         #[cfg(target_os = "linux")]
-        if self.player.is_some() || self.provider_sessions.login_open() {
+        if self.provider_sessions.login_open()
+            || self.player.as_ref().is_some_and(|player| !player.resting())
+        {
             return Duration::from_millis(33);
         }
         if self.player.is_some() || self.player_work.is_some() || self.player_retry_at.is_some() {
@@ -2083,6 +2143,7 @@ impl StreamsUi {
             frame,
             ctx,
             allowed && !denied && self.competitors_open,
+            self.away && self.competitors_open,
             &self.provider_sessions,
         );
         let primary_fullscreen = self
@@ -2127,7 +2188,11 @@ impl StreamsUi {
         allowed: bool,
     ) -> bool {
         if !allowed {
-            self.stop_player();
+            if self.away {
+                self.rest_player();
+            } else {
+                self.stop_player();
+            }
             return false;
         }
         if self.competitors_open {
@@ -2204,7 +2269,11 @@ impl StreamsUi {
             .as_ref()
             .is_some_and(|stream| !self.provider_sessions.ready(&stream.provider))
         {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            // The sign-in store asks for a frame when it has been read. Come
+            // back at the latest for the time limit checked above.
+            if let Some(since) = self.player_preparing_since {
+                ctx.request_repaint_after(PREPARATION_LIMIT.saturating_sub(since.elapsed()));
+            }
             return false;
         }
         if let Some(rx) = &self.player_work {
@@ -3425,6 +3494,110 @@ mod tests {
     }
 
     #[test]
+    fn another_tab_keeps_the_selection_and_drops_only_what_was_being_prepared() {
+        let ctx = egui::Context::default();
+        let mut ui = StreamsUi::default();
+        let live = snapshot();
+        ui.selected = live.streams.first().cloned();
+        ui.snapshot = Some(Rc::new(live));
+        ui.received_at = Some(Instant::now());
+        let (tx, rx) = mpsc::channel();
+        ui.player_work = Some(rx);
+        ui.player_attempted = true;
+        ui.player_preparing_since = Some(Instant::now());
+        ui.set_away(true);
+        ui.tick(&ctx, true, false);
+        // The stream is asked for again on return, by the usual first attempt.
+        assert!(ui.selected.is_some());
+        assert!(tx.send(Err("stale".to_string().into())).is_err());
+        assert!(!ui.player_attempted && ui.player_preparing_since.is_none());
+        assert!(ui.player.is_none() && !ui.player_switch_pending);
+        // With no player there is nothing to serve, so Brick does not keep waking.
+        assert!(ui.repaint_after(false) > Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_player_rests_on_another_tab_only_while_its_page_is_quiet() {
+        let ctx = egui::Context::default();
+        let away = |player: StreamPlayer, parked: bool| {
+            let mut ui = StreamsUi::default();
+            let live = snapshot();
+            ui.selected = live.streams.first().cloned();
+            ui.snapshot = Some(Rc::new(live));
+            ui.received_at = Some(Instant::now());
+            ui.player = Some(player);
+            ui.player_switch_pending = parked;
+            ui.set_away(true);
+            ui
+        };
+        let reports = |visible: bool, ready: bool, playing: bool| {
+            let mut player = StreamPlayer::reusable();
+            player.report(visible, ready, playing);
+            player
+        };
+        let asked = |ui: &StreamsUi| ui.player.as_ref().unwrap().asked();
+
+        // Watching a stream: paused and parked for the stream they come back to.
+        let mut ui = away(reports(true, true, true), false);
+        ui.tick(&ctx, true, false);
+        assert!(ui.player.is_some() && ui.player_switch_pending);
+        assert!(ui.selected.is_some());
+        let paused = asked(&ui);
+        assert!(paused > 0, "Its Pause went out as they left");
+        // Paused and hidden, it stays, and is asked nothing more: a Pause
+        // sent again every frame could never be found unconfirmed.
+        ui.player.as_mut().unwrap().report(false, true, false);
+        ui.tick(&ctx, true, false);
+        ui.tick(&ctx, true, false);
+        assert!(ui.player.is_some() && ui.player_switch_pending);
+        assert_eq!(asked(&ui), paused);
+        assert_eq!(ui.repaint_after(false), Duration::from_millis(500));
+        // Its page plays although it is hidden: closed, as leaving the tab
+        // closed every player before. The stream stays selected.
+        ui.player.as_mut().unwrap().report(false, true, true);
+        ui.tick(&ctx, true, false);
+        assert!(ui.player.is_none() && !ui.player_switch_pending);
+        assert!(ui.selected.is_some());
+
+        // The page plays on and never confirms the Pause: kept for the time
+        // every command gets, then closed.
+        let mut ui = away(reports(false, true, true), true);
+        let player = ui.player.as_mut().unwrap();
+        player.pause_unconfirmed_for(StreamPlayer::PAUSE_GRACE / 2);
+        ui.tick(&ctx, true, false);
+        assert!(ui.player.is_some());
+        let player = ui.player.as_mut().unwrap();
+        player.pause_unconfirmed_for(StreamPlayer::PAUSE_GRACE);
+        ui.tick(&ctx, true, false);
+        assert!(ui.player.is_none());
+
+        // Something is still asked of the page as they leave: closed as before.
+        let mut player = reports(true, true, true);
+        player.pause_unconfirmed_for(Duration::ZERO);
+        let mut ui = away(player, false);
+        ui.tick(&ctx, true, false);
+        assert!(ui.player.is_none());
+        // Still opening: closed as before.
+        let mut ui = away(reports(true, false, false), false);
+        ui.tick(&ctx, true, false);
+        assert!(ui.player.is_none());
+        // One that cannot take the next stream: closed as before.
+        let mut player = StreamPlayer::detached();
+        player.report(true, true, true);
+        let mut ui = away(player, false);
+        ui.tick(&ctx, true, false);
+        assert!(ui.player.is_none());
+
+        // Hidden to the tray, the kept player closes like any other.
+        let mut ui = away(reports(false, true, false), true);
+        ui.tick(&ctx, true, false);
+        assert!(ui.player.is_some());
+        ui.set_away(false);
+        ui.tick(&ctx, true, false);
+        assert!(ui.player.is_none());
+    }
+
+    #[test]
     fn losing_authorization_discards_private_data_and_late_results() {
         let mut ui = StreamsUi::default();
         ui.snapshot = Some(Rc::new(snapshot()));
@@ -4461,6 +4634,9 @@ mod tests {
                                 if self.phase == 1 { "youtube" } else { "twitch" },
                             )?;
                             if self.phase == 1 {
+                                // Not `set_away`: this is the tab taken away as
+                                // by hiding the window, which closes the player.
+                                // A tab switch keeps it (`rest_player`).
                                 self.streams.tick(ctx, true, false);
                                 self.next(2);
                             } else {

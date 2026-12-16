@@ -144,14 +144,14 @@ jobs:
         if: steps.deps.outputs.changed == 'true'
         run: cargo test --locked --config 'profile.dev.package.glib.opt-level=3' --test glib_backport
 
-      - name: Test native player resizing, overlays and fullscreen
+      - name: Test native player resizing, resting, overlays and fullscreen
         env:
           GDK_BACKEND: x11
           LIBGL_ALWAYS_SOFTWARE: '1'
           WEBKIT_DISABLE_DMABUF_RENDERER: '1'
         run: |
           # The harness runs one native case per process.
-          for case in resize overlays fullscreen; do
+          for case in resize rest overlays fullscreen; do
             xvfb-run -a dbus-run-session -- cargo test --locked --test native_player -- "$case"
           done
 
