@@ -20,7 +20,7 @@ const MAX_BOOKMARKS: usize = 5000;
 const MAX_LISTS: usize = 200;
 
 /// Where a bookmark plays from.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Source {
     /// A followed guild's pull in RWF Guilds, on one of its streams.
@@ -32,16 +32,17 @@ pub enum Source {
         pull: u64,
         pov: String,
     },
-    /// A pull of the member's own guild, on one raider's recording.
+    /// A pull of the member's own guild, on one raider's VOD.
     Guild {
-        report: String,
-        fight: u64,
+        pull: Box<crate::warcraftlogs::Pull>,
         user_id: String,
-        recording_id: Option<String>,
+        /// "twitch" or "youtube", and the VOD's id there.
+        provider: String,
+        recording_id: String,
     },
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Bookmark {
     pub id: u64,
     #[serde(default)]
@@ -88,7 +89,7 @@ pub struct List {
     pub name: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Book {
     #[serde(default)]
     next_id: u64,
@@ -303,11 +304,6 @@ impl Store {
 
     pub fn ready(&self) -> bool {
         self.0.lock().is_ok_and(|state| state.ready)
-    }
-
-    /// Counts every change, so a view can keep what it derived until then.
-    pub fn revision(&self) -> u64 {
-        self.0.lock().map_or(0, |state| state.revision)
     }
 
     pub fn read<R>(&self, read: impl FnOnce(&Book) -> R) -> Option<R> {

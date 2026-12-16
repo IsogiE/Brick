@@ -895,10 +895,19 @@ mod tests {
                 ours.raider = "Penkek".into();
                 ours.role = Some("healer".into());
                 ours.source = crate::bookmarks::Source::Guild {
-                    report: "abc".into(),
-                    fight: 4,
+                    pull: Box::new(
+                        serde_json::from_value(serde_json::json!({
+                            "report": "abc", "id": 4, "encounter": 1, "difficulty": 5,
+                            "report_start_ms": 0, "remaining": 12.5, "name": "Boss",
+                            "kill": false, "last_phase": null,
+                            "last_phase_is_intermission": false,
+                            "start_ms": 1000, "end_ms": 301000
+                        }))
+                        .unwrap(),
+                    ),
                     user_id: "7".into(),
-                    recording_id: None,
+                    provider: "twitch".into(),
+                    recording_id: "99".into(),
                 };
                 book.add(ours);
                 (list, id)
