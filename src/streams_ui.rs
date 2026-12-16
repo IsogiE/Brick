@@ -67,6 +67,10 @@ pub struct StreamsUi {
     recordings_open: bool,
     competitors_open: bool,
     competitors: crate::competitors_ui::CompetitorsUi,
+    /// The Bookmarks page, and the signed-in member's own book behind it.
+    bookmarks_open: bool,
+    bookmarks_page: crate::bookmarks_ui::BookmarksUi,
+    bookmarks: crate::bookmarks::Store,
     recordings: Option<Rc<Vec<Vod>>>,
     recordings_library: crate::recordings_ui::Library,
     recordings_attempted: bool,
@@ -128,6 +132,9 @@ impl Default for StreamsUi {
             recordings_open: false,
             competitors_open: false,
             competitors: Default::default(),
+            bookmarks_open: false,
+            bookmarks_page: Default::default(),
+            bookmarks: Default::default(),
             recordings: None,
             recordings_library: crate::recordings_ui::Library::default(),
             recordings_attempted: false,
@@ -301,6 +308,8 @@ impl StreamsUi {
             self.provider_user_id = Some(user_id.to_owned());
             self.provider_sessions =
                 Rc::new(crate::stream_player::ProviderSessions::for_account(user_id));
+            self.bookmarks = crate::bookmarks::Store::for_account(user_id);
+            self.competitors.set_bookmarks(self.bookmarks.clone());
         }
     }
 
@@ -314,12 +323,16 @@ impl StreamsUi {
     pub(crate) fn clear_for_guild_switch(&mut self) {
         let sessions = self.provider_sessions.clone();
         let user_id = self.provider_user_id.clone();
+        // A member's bookmarks are their own, whichever guild is open.
+        let bookmarks = self.bookmarks.clone();
         self.stop_player();
         *self = Self {
             provider_sessions: sessions,
             provider_user_id: user_id,
+            bookmarks: bookmarks.clone(),
             ..Self::default()
         };
+        self.competitors.set_bookmarks(bookmarks);
     }
 
     pub(crate) fn tick_guild_switch(&mut self, ctx: &egui::Context) {
@@ -1116,6 +1129,14 @@ impl StreamsUi {
             self.draw_editor(ui.ctx());
             return;
         }
+        if self.bookmarks_open {
+            let store = self.bookmarks.clone();
+            if let Some(bookmark) = self.bookmarks_page.draw(ui, &store) {
+                self.watch_bookmark(&bookmark);
+            }
+            self.draw_editor(ui.ctx());
+            return;
+        }
         let snapshot = self.snapshot.clone();
         let live = snapshot
             .as_ref()
@@ -1404,6 +1425,25 @@ impl StreamsUi {
         self.draw_recording_removal(ui.ctx());
     }
 
+    /// Opens a bookmark where it was taken.
+    fn watch_bookmark(&mut self, bookmark: &crate::bookmarks::Bookmark) {
+        match &bookmark.source {
+            crate::bookmarks::Source::Rwf { .. } => {
+                self.bookmarks_open = false;
+                self.recordings_open = false;
+                self.competitors_open = true;
+                self.confirm_remove_recording = None;
+                self.focused = None;
+                self.selected = None;
+                self.notice = None;
+                // One video view at a time: the competitor player replaces this one.
+                self.stop_player();
+                self.competitors.open_bookmark(bookmark);
+            }
+            crate::bookmarks::Source::Guild { .. } => {}
+        }
+    }
+
     fn draw_toolbar(&mut self, ui: &mut egui::Ui) {
         if ui.available_width() < 640.0 {
             ui.horizontal(|ui| self.draw_mode_tabs(ui));
@@ -1417,23 +1457,49 @@ impl StreamsUi {
     }
 
     fn draw_mode_tabs(&mut self, ui: &mut egui::Ui) {
-        let current = (self.recordings_open, self.competitors_open);
-        let live = crate::stream_widgets::tab(ui, "Live streams", current == (false, false), 116.0)
-            .clicked();
+        let current = (
+            self.recordings_open,
+            self.competitors_open,
+            self.bookmarks_open,
+        );
+        let live = crate::stream_widgets::tab(
+            ui,
+            "Live streams",
+            current == (false, false, false),
+            116.0,
+        )
+        .clicked();
         let vod = crate::stream_widgets::tab(ui, "VODs", self.recordings_open, 88.0).clicked();
         let competitors =
             crate::stream_widgets::tab(ui, "RWF Guilds", self.competitors_open, 112.0).clicked();
+        let count = self
+            .bookmarks
+            .read(|book| book.bookmarks.len())
+            .unwrap_or(0);
+        let label = if count == 0 {
+            "Bookmarks".to_string()
+        } else {
+            format!("Bookmarks {count}")
+        };
+        let bookmarks =
+            crate::stream_widgets::tab(ui, &label, self.bookmarks_open, 124.0).clicked();
         let next = if live {
-            (false, false)
+            (false, false, false)
         } else if vod {
-            (true, false)
+            (true, false, false)
         } else if competitors {
-            (false, true)
+            (false, true, false)
+        } else if bookmarks {
+            (false, false, true)
         } else {
             current
         };
         if next != current {
-            (self.recordings_open, self.competitors_open) = next;
+            (
+                self.recordings_open,
+                self.competitors_open,
+                self.bookmarks_open,
+            ) = next;
             self.confirm_remove_recording = None;
             self.focused = None;
             self.selected = None;

@@ -10,6 +10,7 @@ mod attendance_ui;
 mod autostart;
 mod avatars;
 mod bookmarks;
+mod bookmarks_ui;
 mod boss_timeline;
 mod browser;
 mod cache_maintenance;

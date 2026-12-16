@@ -234,6 +234,15 @@ pub struct CompetitorsUi {
     /// The pull whose video was stopped at its end.
     ended: Option<u64>,
     rect: Option<egui::Rect>,
+    // The member's own bookmarks: the rail's Bookmarks tab, the form open on
+    // one, and the bookmark waiting for its guild's pulls to load.
+    bookmarks: crate::bookmarks::Store,
+    rail_bookmarks: bool,
+    bookmark_edit: Option<crate::bookmarks_ui::Editor>,
+    bookmark_selected: Option<u64>,
+    bookmark_pending: Option<crate::bookmarks::Bookmark>,
+    /// The mark of the bookmark being edited is being dragged on the seek bar.
+    mark_drag: bool,
 }
 
 impl Default for CompetitorsUi {
@@ -283,6 +292,12 @@ impl Default for CompetitorsUi {
             ended: None,
             requested: None,
             rect: None,
+            bookmarks: crate::bookmarks::Store::default(),
+            rail_bookmarks: false,
+            bookmark_edit: None,
+            bookmark_selected: None,
+            bookmark_pending: None,
+            mark_drag: false,
         }
     }
 }
@@ -566,6 +581,8 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     response
 }
 const KNOB: f32 = 6.0;
+/// How near the pointer must be to a bookmark's mark to drag it.
+const MARK_GRAB: f32 = 9.0;
 /// Room the officers' video sync box takes on the seek bar's row.
 const SYNC_WIDTH: f32 = 170.0;
 
@@ -637,7 +654,7 @@ fn dropdown(
 }
 
 /// The WoW role icon, or the guild stream's own icon.
-fn role_texture(ctx: &egui::Context, role: StreamRole) -> egui::TextureHandle {
+pub(crate) fn role_texture(ctx: &egui::Context, role: StreamRole) -> egui::TextureHandle {
     use crate::profile::RaidRole;
     let raid = match role {
         StreamRole::Guild => None,
@@ -810,6 +827,176 @@ impl CompetitorsUi {
                 player.exit_fullscreen();
             }
         }
+    }
+
+    /// The signed-in member's book of bookmarks.
+    pub fn set_bookmarks(&mut self, store: crate::bookmarks::Store) {
+        self.bookmarks = store;
+        self.bookmark_edit = None;
+        self.bookmark_selected = None;
+        self.bookmark_pending = None;
+    }
+
+    /// Opens a bookmark's guild, boss, pull and stream at its time. The pull
+    /// plays once that guild's pulls are read.
+    pub fn open_bookmark(&mut self, bookmark: &crate::bookmarks::Bookmark) {
+        self.open_bookmark_at(bookmark, bookmark.at_ms);
+    }
+
+    fn open_bookmark_at(&mut self, bookmark: &crate::bookmarks::Bookmark, at_ms: i64) {
+        let crate::bookmarks::Source::Rwf {
+            guild,
+            raid,
+            difficulty,
+            encounter,
+            pov,
+            ..
+        } = &bookmark.source
+        else {
+            return;
+        };
+        self.setup_open = false;
+        self.guild = Some(guild.clone());
+        self.tier = Some(raid.clone());
+        self.difficulty = *difficulty;
+        self.boss = Some(*encounter);
+        self.pov = Some(pov.clone());
+        self.rail_bookmarks = true;
+        self.bookmark_selected = Some(bookmark.id);
+        self.player_error = None;
+        let mut pending = bookmark.clone();
+        pending.at_ms = at_ms;
+        self.bookmark_pending = Some(pending);
+        self.play_pending_bookmark();
+    }
+
+    /// Plays the waiting bookmark if its guild's pulls are the ones open.
+    fn play_pending_bookmark(&mut self) {
+        let Some(bookmark) = self.bookmark_pending.clone() else {
+            return;
+        };
+        let crate::bookmarks::Source::Rwf {
+            encounter, pull, ..
+        } = bookmark.source
+        else {
+            self.bookmark_pending = None;
+            return;
+        };
+        let Some(loaded) = self
+            .pulls
+            .as_ref()
+            .filter(|(key, _, _)| self.is_open(key))
+            .map(|(_, loaded, _)| Rc::clone(loaded))
+        else {
+            return;
+        };
+        self.bookmark_pending = None;
+        match loaded.pull(Some(encounter), Some(pull)) {
+            Some((index, found)) => {
+                self.boss = Some(encounter);
+                self.pull = Some(found.id);
+                self.scroll_to = Some(index);
+                self.ended = None;
+                self.notice = None;
+                self.seek_to(found, bookmark.at_ms, true);
+            }
+            None => self.notice = Some("That pull is no longer in the list.".into()),
+        }
+    }
+
+    /// The open boss's bookmarks, from every followed guild: this guild's
+    /// first, then by pull and time.
+    fn boss_bookmarks(&self) -> Vec<crate::bookmarks::Bookmark> {
+        let (Some(raid), Some(encounter)) = (self.tier.as_ref(), self.boss) else {
+            return Vec::new();
+        };
+        let mut shown: Vec<_> = self
+            .bookmarks
+            .read(|book| {
+                book.bookmarks
+                    .iter()
+                    .filter(|bookmark| {
+                        matches!(&bookmark.source, crate::bookmarks::Source::Rwf {
+                            raid: r, difficulty, encounter: e, ..
+                        } if r == raid && *difficulty == self.difficulty && *e == encounter)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let open = self.guild.clone();
+        shown.sort_by_key(|bookmark| {
+            let other = !matches!(&bookmark.source, crate::bookmarks::Source::Rwf { guild, .. }
+                if Some(guild) == open.as_ref());
+            (other, std::cmp::Reverse(bookmark.pull_number), bookmark.at_ms)
+        });
+        shown
+    }
+
+    /// Whether `bookmark` is on the pull now open.
+    fn on_open_pull(&self, bookmark: &crate::bookmarks::Bookmark) -> bool {
+        matches!(&bookmark.source, crate::bookmarks::Source::Rwf {
+            guild, raid, difficulty, encounter, pull, ..
+        } if Some(guild) == self.guild.as_ref()
+            && Some(raid) == self.tier.as_ref()
+            && *difficulty == self.difficulty
+            && Some(*encounter) == self.boss
+            && Some(*pull) == self.pull)
+    }
+
+    /// Saves the moment now playing of the open pull's stream, without
+    /// stopping the video, and opens its form in the rail.
+    fn add_bookmark(&mut self, index: usize, pull: &Pull, boss_name: &str) {
+        let (Some(guild), Some(raid), Some(encounter)) =
+            (self.guild.clone(), self.tier.clone(), self.boss)
+        else {
+            return;
+        };
+        let Some(video) = self.video_of(pull) else {
+            return;
+        };
+        let length_ms = (pull.end_ms - pull.start_ms).max(1000);
+        let guild_name = self
+            .overview
+            .as_ref()
+            .and_then(|overview| overview.guilds.iter().find(|entry| entry.id == guild))
+            .map(|entry| entry.name.clone())
+            .unwrap_or_default();
+        let role = self
+            .pulls
+            .as_ref()
+            .and_then(|(_, loaded, _)| loaded.streams.iter().find(|(name, _)| *name == video.pov))
+            .and_then(|(_, role)| *role);
+        let bookmark = crate::bookmarks::Bookmark {
+            id: 0,
+            name: String::new(),
+            at_ms: self.fight_ms().unwrap_or(0).clamp(0, length_ms),
+            boss: boss_name.to_owned(),
+            pull_number: index as u32 + 1,
+            result: pull.progress(),
+            length_ms,
+            raider: video.pov.clone(),
+            role: role.map(|role| crate::bookmarks_ui::role_name(role).to_owned()),
+            guild_name,
+            lists: Vec::new(),
+            source: crate::bookmarks::Source::Rwf {
+                guild,
+                raid,
+                difficulty: self.difficulty,
+                encounter,
+                pull: pull.id,
+                pov: video.pov.clone(),
+            },
+        };
+        let Some(id) = self.bookmarks.change(|book| book.add(bookmark)).flatten() else {
+            return;
+        };
+        self.rail_bookmarks = true;
+        self.bookmark_selected = Some(id);
+        self.bookmark_edit = self
+            .bookmarks
+            .read(|book| book.get(id).map(crate::bookmarks_ui::Editor::open))
+            .flatten();
     }
 
     /// The loaded pulls, to read while this view changes.
@@ -1142,6 +1329,7 @@ impl CompetitorsUi {
         if fresh || self.selected_pull().is_none() {
             self.open_boss_default();
         }
+        self.play_pending_bookmark();
     }
 
     fn open_boss_default(&mut self) {
@@ -1686,6 +1874,8 @@ impl CompetitorsUi {
             self.draw_scrub(ui, pull);
         }
         ui.add_space(8.0);
+        let mut bookmark = false;
+        let length_ms = (pull.end_ms - pull.start_ms).max(1000);
         egui::Frame::new()
             .fill(Color32::from_rgb(29, 32, 38))
             .corner_radius(5.0)
@@ -1716,6 +1906,21 @@ impl CompetitorsUi {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (next, previous) = (self.step(index, 1), self.step(index, -1));
+                        bookmark = ui
+                            .add_enabled(
+                                !pull.videos.is_empty() && self.bookmarks.ready(),
+                                egui::Button::new(
+                                    RichText::new(format!(
+                                        "Bookmark at {}",
+                                        clock(self.fight_ms().unwrap_or(0).min(length_ms) / 1000)
+                                    ))
+                                    .color(TEXT),
+                                )
+                                .stroke(egui::Stroke::new(1.0_f32, crate::bookmarks_ui::MARK)),
+                            )
+                            .on_hover_text("Save this moment of this stream")
+                            .clicked();
+                        ui.add_space(8.0);
                         if ui
                             .add_enabled(next.is_some(), egui::Button::new("Next"))
                             .clicked()
@@ -1731,6 +1936,9 @@ impl CompetitorsUi {
                     });
                 });
             });
+        if bookmark {
+            self.add_bookmark(index, pull, boss_name);
+        }
         ui.add_space(8.0);
         self.draw_notes(ui, pull);
     }
@@ -1770,6 +1978,16 @@ impl CompetitorsUi {
             .is_some_and(|(_, notes, _)| notes.can_edit);
         let mut seek = None;
         let mut synced = None;
+        let marks: Vec<(u64, i64)> = self
+            .bookmarks
+            .read(|book| {
+                book.bookmarks
+                    .iter()
+                    .filter(|bookmark| self.on_open_pull(bookmark))
+                    .map(|bookmark| (bookmark.id, bookmark.at_ms))
+                    .collect()
+            })
+            .unwrap_or_default();
         control_row(ui, SCRUB_ROW, |ui| {
             let now = self.scrub_ms.or(playing).unwrap_or(0).max(0);
             let shown = now.min(length_ms);
@@ -1803,24 +2021,79 @@ impl CompetitorsUi {
                     egui::Stroke::new(2.0_f32, LATE),
                 );
             }
+            // The member's bookmarks on this pull. The one whose form is open
+            // shows where the form's time is and can be dragged.
+            let mut handle = None;
+            for (id, saved_ms) in &marks {
+                let editing = self
+                    .bookmark_edit
+                    .as_ref()
+                    .filter(|form| form.id == *id);
+                let ms = editing
+                    .and_then(|form| form.at_ms())
+                    .unwrap_or(*saved_ms)
+                    .clamp(0, length_ms);
+                let x = at(ms);
+                let (half, top) = if editing.is_some() { (5.0, 9.0) } else { (3.5, 7.0) };
+                let tip = egui::pos2(x, track.top() - 1.0);
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        egui::pos2(x - half, tip.y - top),
+                        egui::pos2(x + half, tip.y - top),
+                        tip,
+                    ],
+                    crate::bookmarks_ui::MARK,
+                    if editing.is_some() {
+                        egui::Stroke::new(1.0_f32, TEXT)
+                    } else {
+                        egui::Stroke::NONE
+                    },
+                ));
+                if editing.is_some() {
+                    painter.vline(
+                        x,
+                        egui::Rangef::new(track.top() - 1.0, track.bottom() + 4.0),
+                        egui::Stroke::new(2.0_f32, crate::bookmarks_ui::MARK),
+                    );
+                    handle = Some(x);
+                }
+            }
             painter.circle_filled(egui::pos2(at(shown), track.center().y), KNOB, TEXT);
             let pointer = |pos: egui::Pos2| {
                 (((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) * length_ms as f32) as i64
             };
-            if let Some(pos) = response.hover_pos() {
-                response.clone().on_hover_text(clock(pointer(pos) / 1000));
+            if response.drag_started() {
+                self.mark_drag = handle
+                    .zip(response.interact_pointer_pos())
+                    .is_some_and(|(x, pos)| (pos.x - x).abs() <= MARK_GRAB);
             }
-            if response.dragged() {
-                if let Some(pos) = response.interact_pointer_pos() {
-                    self.scrub_ms = Some(pointer(pos));
+            if self.mark_drag {
+                if let (Some(pos), Some(form)) =
+                    (response.interact_pointer_pos(), self.bookmark_edit.as_mut())
+                {
+                    form.set_ms(pointer(pos));
+                }
+                if response.drag_stopped() {
+                    self.mark_drag = false;
+                    // The video shows the moment the mark was dropped on.
+                    seek = self.bookmark_edit.as_ref().and_then(|form| form.at_ms());
+                }
+            } else {
+                if response.dragged() {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        self.scrub_ms = Some(pointer(pos));
+                    }
+                }
+                if response.drag_stopped() || response.clicked() {
+                    seek = response
+                        .interact_pointer_pos()
+                        .map(pointer)
+                        .or(self.scrub_ms);
+                    self.scrub_ms = None;
                 }
             }
-            if response.drag_stopped() || response.clicked() {
-                seek = response
-                    .interact_pointer_pos()
-                    .map(pointer)
-                    .or(self.scrub_ms);
-                self.scrub_ms = None;
+            if let Some(pos) = response.hover_pos() {
+                response.clone().on_hover_text(clock(pointer(pos) / 1000));
             }
             ui.add_sized(
                 egui::vec2(44.0, SCRUB_ROW),
@@ -2599,6 +2872,26 @@ impl CompetitorsUi {
         let selected = self.selected_pull().map(|(index, _)| index);
         let mut chosen_boss = None;
         let mut jump = None;
+        let saved = self.boss_bookmarks();
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+            if crate::stream_widgets::tab(ui, "Pulls", !self.rail_bookmarks, width).clicked() {
+                self.rail_bookmarks = false;
+            }
+            let label = if saved.is_empty() {
+                "Bookmarks".to_string()
+            } else {
+                format!("Bookmarks {}", saved.len())
+            };
+            if crate::stream_widgets::tab(ui, &label, self.rail_bookmarks, width).clicked() {
+                self.rail_bookmarks = true;
+            }
+        });
+        ui.add_space(8.0);
+        if self.rail_bookmarks {
+            self.draw_bookmarks(ui, &saved);
+            return;
+        }
 
         // The boss card: a boss picker, the boss's result and its progress.
         egui::Frame::new()
@@ -2809,6 +3102,33 @@ impl CompetitorsUi {
         if let Some(index) = clicked {
             self.select(index, true);
             self.scroll_to = None;
+        }
+    }
+
+    /// The rail's Bookmarks tab: the open boss's bookmarks.
+    fn draw_bookmarks(&mut self, ui: &mut egui::Ui, saved: &[crate::bookmarks::Bookmark]) {
+        let now = self.fight_ms();
+        let open: Vec<u64> = saved
+            .iter()
+            .filter(|bookmark| self.on_open_pull(bookmark))
+            .map(|bookmark| bookmark.id)
+            .collect();
+        let store = self.bookmarks.clone();
+        let mut seek = None;
+        let opened = crate::bookmarks_ui::rail(
+            ui,
+            &store,
+            saved,
+            self.bookmark_selected,
+            &mut self.bookmark_edit,
+            |bookmark| now.filter(|_| open.contains(&bookmark.id)),
+            &mut seek,
+        );
+        if let Some(bookmark) = opened {
+            self.open_bookmark(&bookmark);
+        }
+        if let Some((bookmark, at_ms)) = seek {
+            self.open_bookmark_at(&bookmark, at_ms);
         }
     }
 
@@ -3136,6 +3456,78 @@ mod tests {
         let key = ui.pulls_key().unwrap();
         ui.adopt_pulls(key, Rc::new(pulls().into()));
         ui
+    }
+
+    #[test]
+    fn a_bookmark_saves_the_stream_pull_and_time_and_opens_its_form() {
+        let mut ui = opened();
+        let (index, pull) = ui.selected_pull().map(|(i, pull)| (i, pull.clone())).unwrap();
+        ui.add_bookmark(index, &pull, "Ula'tek");
+        let book = ui.bookmarks.snapshot();
+        let saved = &book.bookmarks[0];
+        // No video is playing in a test, so the bookmark is the pull's start.
+        assert_eq!(
+            (saved.at_ms, saved.pull_number, saved.raider.as_str(), saved.boss.as_str()),
+            (0, 3, "Guild stream", "Ula'tek")
+        );
+        assert_eq!((saved.result.as_str(), saved.length_ms), ("81% P1", 137_000));
+        assert_eq!(
+            saved.source,
+            crate::bookmarks::Source::Rwf {
+                guild: "liquid".into(),
+                raid: "the-venomous-abyss".into(),
+                difficulty: MYTHIC,
+                encounter: 3492,
+                pull: 4,
+                pov: "Guild stream".into(),
+            }
+        );
+        assert!(ui.rail_bookmarks);
+        assert_eq!(ui.bookmark_edit.as_ref().map(|form| form.id), Some(saved.id));
+        assert!(ui.on_open_pull(saved));
+        assert_eq!(ui.boss_bookmarks().len(), 1);
+        // A pull without video has nothing to bookmark.
+        ui.select(0, true);
+        let (index, pull) = ui.selected_pull().map(|(i, pull)| (i, pull.clone())).unwrap();
+        ui.add_bookmark(index, &pull, "Ula'tek");
+        assert_eq!(ui.bookmarks.snapshot().bookmarks.len(), 1);
+    }
+
+    #[test]
+    fn a_bookmark_opens_its_pull_and_stream_at_its_time() {
+        let mut ui = opened();
+        let (index, pull) = ui.selected_pull().map(|(i, pull)| (i, pull.clone())).unwrap();
+        ui.add_bookmark(index, &pull, "Ula'tek");
+        let id = ui.bookmarks.snapshot().bookmarks[0].id;
+        ui.bookmarks.change(|book| book.set_time(id, 80_000));
+        let saved = ui.bookmarks.snapshot().get(id).unwrap().clone();
+        // Somewhere else in the same guild: it plays at once.
+        ui.boss = Some(3470);
+        ui.open_boss_default();
+        ui.open_bookmark(&saved);
+        assert_eq!((ui.boss, ui.pull), (Some(3492), Some(4)));
+        assert_eq!(ui.target.as_ref().map(|target| target.seconds), Some(2774.0));
+        assert!(ui.bookmark_pending.is_none());
+        // From another guild's pulls: it waits for its own guild's to load.
+        ui.guild = Some("echo".into());
+        ui.target = None;
+        ui.open_bookmark(&saved);
+        assert_eq!(ui.guild.as_deref(), Some("liquid"));
+        ui.pulls = None;
+        ui.target = None;
+        ui.open_bookmark(&saved);
+        assert!(ui.bookmark_pending.is_some() && ui.target.is_none());
+        let key = ui.pulls_key().unwrap();
+        ui.adopt_pulls(key, Rc::new(pulls().into()));
+        assert_eq!(ui.pull, Some(4));
+        assert_eq!(ui.target.as_ref().map(|target| target.seconds), Some(2774.0));
+        // A pull that is gone says so.
+        let mut gone = saved.clone();
+        if let crate::bookmarks::Source::Rwf { pull, .. } = &mut gone.source {
+            *pull = 99;
+        }
+        ui.open_bookmark(&gone);
+        assert_eq!(ui.notice.as_deref(), Some("That pull is no longer in the list."));
     }
 
     #[test]
