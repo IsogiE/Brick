@@ -809,10 +809,18 @@ impl BookmarksUi {
             let shown = in_list.iter().filter(|b| self.from.keeps(b)).count();
             ui.label(RichText::new(counted(shown, "bookmark")).color(MUTED));
             // Only when a change could not be sent; it is kept on this computer.
-            if store.sent() == Sent::Waiting {
+            let waiting = match store.sent() {
+                Sent::Waiting => Some("Saved on this computer. Brick keeps trying."),
+                Sent::Refused => Some(
+                    "Saved on this computer. The server did not take it. \
+                     Brick sends it again with your next change.",
+                ),
+                Sent::Settled | Sent::Sending => None,
+            };
+            if let Some(why) = waiting {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(RichText::new("Not synced").small().color(MUTED))
-                        .on_hover_text("Saved on this computer. Brick keeps trying.");
+                        .on_hover_text(why);
                 });
             }
         });

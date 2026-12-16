@@ -35,6 +35,11 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const ROLES: [&str; 4] = ["guild", "tank", "healer", "dps"];
 /// The largest whole number JSON carries exactly.
 const MAX_ID: u64 = (1 << 53) - 1;
+/// Ids below this were counted up from 1 by Brick 0.10.0, where two
+/// computers could give different bookmarks the same one.
+const COUNTED_IDS: u64 = 1 << 32;
+/// How many sent books without an answer are remembered.
+const MAX_UNANSWERED: usize = 3;
 /// How long a change that could not be sent waits before the next try. The
 /// wait doubles up to ten times this while the server stays out of reach.
 const RETRY: Duration = if cfg!(test) {
@@ -134,9 +139,16 @@ pub fn clock(ms: i64) -> String {
 /// characters, single spaces, at most `limit` characters.
 fn clean(text: &str, limit: usize) -> String {
     use unicode_normalization::UnicodeNormalization;
+    // U+FEFF is a space to the server's blank check (JavaScript's trim).
     let plain: String = text
         .nfc()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || c == '\u{feff}' {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     let line = plain.split_whitespace().collect::<Vec<_>>().join(" ");
     let cut: String = line.chars().take(limit).collect();
@@ -378,6 +390,10 @@ struct Saved {
     /// change made on another computer can be merged with this one's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base: Option<Book>,
+    /// Books sent on `synced` whose answer never came. The server may hold
+    /// one of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sent: Vec<Book>,
 }
 
 /// The member's book as their guild's server holds it.
@@ -452,7 +468,10 @@ impl Http {
             return Err(Failure::Stale);
         }
         if !status.is_success() {
-            let later = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
+            // 401 and 403 are about the sign-in, which Brick renews by
+            // itself, not about the book: they are tried again too.
+            let later =
+                status.is_server_error() || matches!(status.as_u16(), 401 | 403 | 408 | 429);
             return Err(if later {
                 Failure::Later
             } else {
@@ -511,6 +530,9 @@ pub enum Sent {
     Sending,
     /// A change could not be sent; it is kept here and tried again.
     Waiting,
+    /// The server did not take the book; it is kept here and sent again
+    /// with the next change or the next start.
+    Refused,
 }
 
 enum Step {
@@ -534,6 +556,9 @@ struct State {
     base: Book,
     /// The book holds changes the server has not taken yet.
     dirty: bool,
+    /// Books sent on `synced` whose answer never came: the server may hold
+    /// one of them instead of `base`.
+    sent: Vec<Book>,
     syncing: bool,
     /// The last try to send or read failed.
     failed: bool,
@@ -555,6 +580,7 @@ impl State {
             synced: 0,
             base: Book::default(),
             dirty: false,
+            sent: Vec::new(),
             syncing: false,
             failed: false,
             nudged: false,
@@ -630,6 +656,10 @@ impl Store {
                             None if state.dirty => Book::default(),
                             None => saved.book.clone(),
                         };
+                        if state.server.is_some() {
+                            state.sent = saved.sent;
+                            state.sent.truncate(MAX_UNANSWERED);
+                        }
                         state.book = saved.book;
                     }
                     // A file that can't be used is set aside, never written
@@ -695,7 +725,8 @@ impl Store {
 
     pub fn sent(&self) -> Sent {
         match self.0.lock() {
-            Ok(state) if state.dirty && state.failed => Sent::Waiting,
+            Ok(state) if state.dirty && state.failed && state.syncing => Sent::Waiting,
+            Ok(state) if state.dirty && state.failed => Sent::Refused,
             Ok(state) if state.dirty => Sent::Sending,
             _ => Sent::Settled,
         }
@@ -786,6 +817,27 @@ impl Store {
         };
         let mut stale = false;
         if dirty {
+            // Kept until the answer comes: if it never does, the server may
+            // hold this book, and a later merge has to start from it.
+            let noted = match self.0.lock() {
+                Ok(mut state) if state.sent.last().is_none_or(|last| !last.same(&book)) => {
+                    if state.sent.len() >= MAX_UNANSWERED {
+                        state.sent.remove(0);
+                    }
+                    state.sent.push(book.clone());
+                    self.save(&mut state);
+                    true
+                }
+                Ok(_) => false,
+                Err(_) => return Step::Done,
+            };
+            // The server answered that it did not take this book.
+            let untaken = |store: &Self| {
+                if let (true, Ok(mut state)) = (noted, store.0.lock()) {
+                    state.sent.pop();
+                    store.save(&mut state);
+                }
+            };
             match server.save(synced, &book) {
                 Ok(kept) => {
                     let Ok(mut state) = self.0.lock() else {
@@ -797,6 +849,9 @@ impl Store {
                     state.synced = kept.revision;
                     state.dirty = !state.book.same(&kept.book);
                     state.base = kept.book;
+                    // It took a save made on that revision, so no earlier one
+                    // arrived or still can.
+                    state.sent.clear();
                     state.failed = false;
                     self.save(&mut state);
                     if state.dirty {
@@ -809,9 +864,15 @@ impl Store {
                 }
                 // Another computer's change got there first: read it below
                 // and send the two together.
-                Err(Failure::Stale) => stale = true,
+                Err(Failure::Stale) => {
+                    untaken(self);
+                    stale = true;
+                }
                 Err(Failure::Later) => return self.wait_sync(),
-                Err(Failure::Refused) => return self.stop_sync(true),
+                Err(Failure::Refused) => {
+                    untaken(self);
+                    return self.stop_sync(true);
+                }
             }
         }
         let remote = match server.load() {
@@ -836,9 +897,15 @@ impl Store {
             // Nothing says what it dropped, so both books are kept whole.
             state.book = merge(&shown, &remote.book, &Book::default());
         } else if remote.revision > state.synced {
-            state.book = merge(&shown, &remote.book, &state.base);
+            let base = base_with(&state.base, &state.sent, &remote.book);
+            state.book = merge(&shown, &remote.book, &base);
         }
         // Otherwise the server holds `base` and there is nothing to take.
+        if remote.revision != state.synced {
+            // The server moved on: a save made on the old revision that has
+            // not arrived by now is refused when it does.
+            state.sent.clear();
+        }
         state.base = remote.book;
         state.synced = remote.revision;
         state.dirty = !state.book.same(&state.base);
@@ -901,6 +968,7 @@ impl Store {
                         dirty: state.dirty,
                         // Without unsent changes the base is the book itself.
                         base: state.dirty.then(|| state.base.clone()),
+                        sent: state.sent.clone(),
                     },
                     state.revision,
                 ),
@@ -968,6 +1036,33 @@ fn pause(book: &Weak<Mutex<State>>, wait: Duration) -> bool {
     true
 }
 
+/// The book to merge from when a save's answer never came. Where the server
+/// holds a bookmark or list exactly as one of those saves sent it, that is
+/// what both sides started from: a change made here since then is this
+/// computer's change, not the server's.
+fn base_with(base: &Book, sent: &[Book], remote: &Book) -> Book {
+    let mut start = base.clone();
+    for sent in sent {
+        for theirs in &remote.bookmarks {
+            if sent.get(theirs.id) == Some(theirs) {
+                match start.bookmarks.iter_mut().find(|b| b.id == theirs.id) {
+                    Some(held) => held.clone_from(theirs),
+                    None => start.bookmarks.push(theirs.clone()),
+                }
+            }
+        }
+        for theirs in &remote.lists {
+            if sent.list(theirs.id) == Some(theirs) {
+                match start.lists.iter_mut().find(|l| l.id == theirs.id) {
+                    Some(held) => held.clone_from(theirs),
+                    None => start.lists.push(theirs.clone()),
+                }
+            }
+        }
+    }
+    start
+}
+
 /// This computer's book and the server's, brought together. `base` is the
 /// book both started from, as git merges two branches from their common
 /// ancestor: what one side added, renamed, moved or removed since then is
@@ -1005,15 +1100,28 @@ fn merge(local: &Book, remote: &Book, base: &Book) -> Book {
         }
         seen
     };
+    // The lists a side means a bookmark to be in. Deleting a list takes it
+    // off every bookmark, which is the list's change, not the bookmark's: a
+    // list one side deleted counts as the bookmark had it before.
+    let meant = |side: &Book, bookmark: &Bookmark, was: &Bookmark| -> Vec<u64> {
+        let mut ids = bookmark.lists.clone();
+        ids.extend(
+            was.lists
+                .iter()
+                .filter(|id| side.list(**id).is_none() && !bookmark.lists.contains(id)),
+        );
+        ids
+    };
     // A bookmark's own changes: its name, its time and the lists it is in.
-    // Leaving a list because the list was deleted is not one of them.
-    let differs = |a: &Bookmark, b: &Bookmark| {
-        let (mut a_lists, mut b_lists) = (kept(&a.lists), kept(&b.lists));
-        a_lists.sort_unstable();
-        b_lists.sort_unstable();
-        a.name != b.name || a.at_ms != b.at_ms || a_lists != b_lists
+    let differs = |side: &Book, now: &Bookmark, was: &Bookmark| {
+        let (mut now_lists, mut was_lists) = (kept(&meant(side, now, was)), kept(&was.lists));
+        now_lists.sort_unstable();
+        was_lists.sort_unstable();
+        now.name != was.name || now.at_ms != was.at_ms || now_lists != was_lists
     };
     let mut bookmarks: Vec<Bookmark> = Vec::new();
+    // This computer's bookmarks that share an id with another bookmark.
+    let mut renumbered: Vec<Bookmark> = Vec::new();
     for theirs in &remote.bookmarks {
         let was = base.get(theirs.id);
         match (local.get(theirs.id), was) {
@@ -1026,15 +1134,24 @@ fn merge(local: &Book, remote: &Book, base: &Book) -> Book {
                 if ours.at_ms != was.at_ms {
                     both.at_ms = ours.at_ms;
                 }
+                let ours_lists = meant(local, ours, was);
+                both.lists = meant(remote, theirs, was);
                 both.lists
-                    .retain(|id| !was.lists.contains(id) || ours.lists.contains(id));
+                    .retain(|id| !was.lists.contains(id) || ours_lists.contains(id));
                 both.lists
-                    .extend(ours.lists.iter().filter(|id| !was.lists.contains(id)));
+                    .extend(ours_lists.iter().filter(|id| !was.lists.contains(id)));
                 bookmarks.push(both);
+            }
+            // Brick 0.10.0 counted ids up from 1 on every computer, so two
+            // different bookmarks can hold one id. With nothing to say they
+            // are one bookmark, both are kept.
+            (Some(ours), None) if ours.id < COUNTED_IDS && unlike(ours, theirs) => {
+                bookmarks.push(theirs.clone());
+                renumbered.push(ours.clone());
             }
             // Saved here and already on the server: this computer's is the newer.
             (Some(ours), None) => bookmarks.push(ours.clone()),
-            (None, Some(was)) if !differs(theirs, was) => {}
+            (None, Some(was)) if !differs(remote, theirs, was) => {}
             (None, _) => bookmarks.push(theirs.clone()),
         }
     }
@@ -1042,7 +1159,10 @@ fn merge(local: &Book, remote: &Book, base: &Book) -> Book {
         if remote.get(ours.id).is_some() {
             continue;
         }
-        if base.get(ours.id).is_none_or(|was| differs(ours, was)) {
+        if base
+            .get(ours.id)
+            .is_none_or(|was| differs(local, ours, was))
+        {
             bookmarks.push(ours.clone());
         }
     }
@@ -1064,7 +1184,27 @@ fn merge(local: &Book, remote: &Book, base: &Book) -> Book {
             merged.bookmarks[index].id = merged.take_id();
         }
     }
+    for mut bookmark in renumbered {
+        if merged.bookmarks.len() >= MAX_BOOKMARKS {
+            break;
+        }
+        bookmark.id = merged.take_id();
+        bookmark.lists = merged
+            .lists
+            .iter()
+            .map(|list| list.id)
+            .filter(|id| bookmark.lists.contains(id))
+            .collect();
+        merged.bookmarks.push(bookmark);
+    }
     merged
+}
+
+/// Whether two bookmarks with one id differ in more than their lists.
+fn unlike(a: &Bookmark, b: &Bookmark) -> bool {
+    let mut b = b.clone();
+    b.lists.clone_from(&a.lists);
+    *a != b
 }
 
 enum Unusable {
@@ -1094,6 +1234,7 @@ fn read_saved(path: &PathBuf) -> Result<Saved, Unusable> {
             .base
             .as_ref()
             .is_some_and(|base| !base.within_limits())
+        || saved.sent.iter().any(|sent| !sent.within_limits())
     {
         return Err(Unusable::Damaged);
     }
@@ -1171,6 +1312,8 @@ mod tests {
         let phase = book.add_list("Ula'tek phase 3").unwrap();
         let healing = book.add_list("Healer cooldowns").unwrap();
         assert_eq!(book.add_list("   "), None);
+        // A space to the server's blank check, so one here too.
+        assert_eq!(book.add_list("\u{feff}"), None);
         let id = book.add(sample("Double cast", 190_000)).unwrap();
         book.set_in_list(id, phase, true);
         book.set_in_list(id, healing, true);
@@ -1616,6 +1759,135 @@ mod tests {
     }
 
     #[test]
+    fn a_change_undone_after_a_lost_answer_stays_undone() {
+        let dir = scratch();
+        let server = Arc::new(Fake::default());
+        let store = computer(&dir, "first.json", &server);
+        let kept = store
+            .change(|book| book.add(sample("Kept", 500)).unwrap())
+            .unwrap();
+        wait(|| store.settled());
+        server.0.lock().unwrap().lose_answer = true;
+        let id = store
+            .change(|book| {
+                book.rename(kept, "Renamed, then named back");
+                book.add(sample("Added, then removed", 1_000)).unwrap()
+            })
+            .unwrap();
+        wait(|| server.0.lock().unwrap().saves == 2);
+        // The server took both changes, and this computer never heard. Both
+        // are undone before it is reached again.
+        store.change(|book| {
+            book.remove(id);
+            book.rename(kept, "Kept");
+        });
+        server.0.lock().unwrap().offline = false;
+        store.sync();
+        wait(|| store.settled() && server.0.lock().unwrap().book.same(&store.snapshot()));
+        assert_eq!(named(&store.snapshot()), vec![("Kept".to_string(), 500)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_lost_answer_is_remembered_when_brick_restarts() {
+        let dir = scratch();
+        let server = Arc::new(Fake::default());
+        let store = computer(&dir, "first.json", &server);
+        server.0.lock().unwrap().lose_answer = true;
+        let id = store
+            .change(|book| book.add(sample("Added, then removed", 1_000)).unwrap())
+            .unwrap();
+        wait(|| server.0.lock().unwrap().saves == 1);
+        store.change(|book| book.remove(id));
+        // Nothing waits to be sent, and the file still says what was.
+        wait(|| {
+            read_saved(&dir.join("first.json")).is_ok_and(|saved| {
+                !saved.dirty && saved.sent.len() == 1 && saved.book.bookmarks.is_empty()
+            })
+        });
+        drop(store);
+        server.0.lock().unwrap().offline = false;
+        let again = computer(&dir, "first.json", &server);
+        wait(|| again.settled() && server.0.lock().unwrap().book.bookmarks.is_empty());
+        assert!(again.snapshot().bookmarks.is_empty());
+        wait(|| read_saved(&dir.join("first.json")).is_ok_and(|saved| saved.sent.is_empty()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_list_renamed_on_one_computer_and_deleted_on_the_other_keeps_its_bookmarks() {
+        let mut base = Book::default();
+        let list = base.add_list("Phase 3").unwrap();
+        let other = base.add_list("Other").unwrap();
+        let in_list = base.add(sample("In the list", 1_000)).unwrap();
+        let removed = base.add(sample("Removed", 2_000)).unwrap();
+        base.set_in_list(in_list, list, true);
+        base.set_in_list(in_list, other, true);
+        base.set_in_list(removed, list, true);
+        let mut renamed = base.clone();
+        renamed.rename_list(list, "Last phase");
+        renamed.remove(removed);
+        let mut deleted = base.clone();
+        deleted.delete_list(list);
+        deleted.set_in_list(in_list, other, false);
+        // A change beats a removal: the list stays, with what was in it.
+        for merged in [
+            merge(&renamed, &deleted, &base),
+            merge(&deleted, &renamed, &base),
+        ] {
+            assert_eq!(merged.list(list).unwrap().name, "Last phase");
+            // Taken out of the other list on purpose; that still holds.
+            assert_eq!(merged.get(in_list).unwrap().lists, vec![list]);
+            // Deleting its list did not change the removed bookmark.
+            assert!(merged.get(removed).is_none());
+        }
+        // A list only deleted is gone from its bookmarks too.
+        let merged = merge(&base, &deleted, &base);
+        assert!(merged.list(list).is_none());
+        assert!(merged.get(in_list).unwrap().lists.is_empty());
+    }
+
+    #[test]
+    fn two_bookmarks_given_one_id_by_brick_0_10_0_are_both_kept() {
+        let numbered = |name: &str, at_ms: i64| {
+            let mut bookmark = sample(name, at_ms);
+            bookmark.id = 7;
+            bookmark
+        };
+        let book = |bookmark: Bookmark| Book {
+            next_id: 8,
+            bookmarks: vec![bookmark],
+            lists: Vec::new(),
+        };
+        let (here, there) = (
+            book(numbered("Here", 1_000)),
+            book(numbered("There", 2_000)),
+        );
+        let merged = merge(&here, &there, &Book::default());
+        assert_eq!(
+            named(&merged),
+            vec![("Here".to_string(), 1_000), ("There".to_string(), 2_000)]
+        );
+        // The server's keeps the id; this computer's gets a new one.
+        assert_eq!(merged.get(7).unwrap().name, "There");
+        assert!(merged
+            .bookmarks
+            .iter()
+            .all(|b| b.id == 7 || b.id > COUNTED_IDS));
+        // The same bookmark on both sides is one bookmark.
+        let merged = merge(&here, &here, &Book::default());
+        assert_eq!(merged.bookmarks.len(), 1);
+        // An id made by this version names one bookmark: this computer's
+        // change to it is kept, as before.
+        let mut newer = here.clone();
+        newer.bookmarks[0].id = COUNTED_IDS + 1;
+        let mut theirs = newer.clone();
+        theirs.bookmarks[0].name = "There".into();
+        let merged = merge(&newer, &theirs, &Book::default());
+        assert_eq!(named(&merged), vec![("Here".to_string(), 1_000)]);
+    }
+
+    #[test]
     fn what_the_server_does_not_keep_leaves_this_computer_too() {
         let dir = scratch();
         let server = Arc::new(Fake::default());
@@ -1638,7 +1910,8 @@ mod tests {
         let store = computer(&dir, "first.json", &server);
         server.0.lock().unwrap().refuse = true;
         store.change(|book| book.add(sample("Kept here", 1_000)));
-        wait(|| store.sent() == Sent::Waiting);
+        // Not "trying again": asking the same thing would get the same answer.
+        wait(|| store.sent() == Sent::Refused);
         assert_eq!(store.snapshot().bookmarks.len(), 1);
         server.0.lock().unwrap().refuse = false;
         store.sync();
