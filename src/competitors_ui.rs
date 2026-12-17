@@ -1526,7 +1526,10 @@ impl CompetitorsUi {
                             Some(preferences),
                             sessions.clone(),
                         ) {
-                            Ok(player) => self.player = Some(player),
+                            Ok(mut player) => {
+                                player.follow_sound(crate::stream_sound::shared());
+                                self.player = Some(player);
+                            }
                             Err(error) => self.player_error = Some(error),
                         }
                     }
@@ -1560,6 +1563,8 @@ impl CompetitorsUi {
             self.requested = Some((video.key(), seconds));
             self.player_work = Some(spawn(ctx, move |access| {
                 let url = competitors::player_url(access, &video, seconds, autoplay)?;
+                // Read the remembered sound here, off the GUI thread.
+                let _ = crate::stream_sound::shared();
                 Ok((url, access.clone(), Preferences::load()))
             }));
         }

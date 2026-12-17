@@ -151,7 +151,7 @@ jobs:
           WEBKIT_DISABLE_DMABUF_RENDERER: '1'
         run: |
           # The harness runs one native case per process.
-          for case in resize rest overlays fullscreen; do
+          for case in resize rest sound overlays fullscreen; do
             xvfb-run -a dbus-run-session -- cargo test --locked --test native_player -- "$case"
           done
 

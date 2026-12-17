@@ -39,6 +39,7 @@ mod review_ui;
 mod single_instance;
 mod stream_player;
 mod stream_preferences;
+mod stream_sound;
 mod stream_time;
 mod stream_widgets;
 mod streams;

@@ -2331,7 +2331,8 @@ impl StreamsUi {
                             self.preferences.clone(),
                             self.provider_sessions.clone(),
                         ) {
-                            Ok(player) => {
+                            Ok(mut player) => {
+                                player.follow_sound(crate::stream_sound::shared());
                                 self.player = Some(player);
                                 self.player_switch_pending = false;
                             }
@@ -2359,6 +2360,8 @@ impl StreamsUi {
             crate::guild::spawn(move || {
                 let result = access_token().and_then(|token| {
                     let preferences = Some(preferences.unwrap_or_else(Preferences::load));
+                    // Read the remembered sound here, off the GUI thread.
+                    let _ = crate::stream_sound::shared();
                     streams::player_url_for_stream(&stream, &token).map(|url| {
                         let url = player_url_for_playback(&url, playback.as_ref());
                         (url, token, preferences)

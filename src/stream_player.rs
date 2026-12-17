@@ -19,6 +19,7 @@ use wry::{
 };
 
 use crate::stream_preferences::{PreferenceBridge, Preferences};
+use crate::stream_sound::Sound;
 
 #[cfg(test)]
 mod capture;
@@ -136,6 +137,10 @@ pub struct PlaybackState {
     pub pause_intent: bool,
     /// Provider Play opposing the wrapper's paused intent; not a settled ACK.
     pub play_intent: bool,
+    /// The provider's own sound, reported once the page has applied Brick's.
+    pub muted: Option<bool>,
+    /// A percentage. Read as a plain number so a stray value never costs the state.
+    pub volume: Option<f64>,
     #[serde(skip)]
     pub seeking: Option<f64>,
     /// A native action awaiting a fresh provider acknowledgement.
@@ -196,6 +201,41 @@ pub enum PlaybackCommand {
     Pause,
 }
 
+/// A player that takes the viewer's remembered sound and follows the
+/// provider's own controls. Players without it keep the page's muted start.
+struct SoundLink {
+    store: crate::stream_sound::Store,
+    /// What this page was last asked for or last reported, and when it was asked.
+    sent: Cell<Option<(Sound, Instant)>>,
+}
+
+#[derive(Debug, PartialEq)]
+enum SoundStep {
+    Ask(Sound),
+    Keep(Sound),
+    Nothing,
+}
+
+/// The page reports a sound only after applying the one it was asked for, and
+/// only a read begun after that request can hold the viewer's own change.
+fn sound_step(wanted: Sound, sent: Option<(Sound, Instant)>, state: &PlaybackState) -> SoundStep {
+    if !state.ready {
+        return SoundStep::Nothing;
+    }
+    let Some((sent, asked)) = sent.filter(|(sent, _)| *sent == wanted) else {
+        return SoundStep::Ask(wanted);
+    };
+    let Some(muted) = state.muted.filter(|_| state.is_fresh_after(asked)) else {
+        return SoundStep::Nothing;
+    };
+    let heard = Sound::heard(muted, state.volume, sent.volume);
+    if heard == sent {
+        SoundStep::Nothing
+    } else {
+        SoundStep::Keep(heard)
+    }
+}
+
 pub struct StreamPlayer {
     _cache_usage: crate::cache_maintenance::PlayerLease,
     webview: Option<WebView>,
@@ -222,6 +262,7 @@ pub struct StreamPlayer {
     pending_seek: Option<(f64, bool, Instant)>,
     pending_playback: Option<(bool, Instant)>,
     command_retried: bool,
+    sound: Option<SoundLink>,
     /// How many commands were asked of this player.
     #[cfg(test)]
     asked: Cell<usize>,
@@ -525,6 +566,7 @@ impl StreamPlayer {
             pending_seek: initial_seek.map(|target| (target, !paused, created)),
             pending_playback: initial_seek.map(|_| (!paused, created)),
             command_retried: false,
+            sound: None,
             #[cfg(test)]
             asked: Cell::new(0),
             #[cfg(test)]
@@ -752,6 +794,7 @@ impl StreamPlayer {
         self.pending_seek = target.map(|target| (target, resume, self.created));
         self.pending_playback = target.map(|_| (resume, self.created));
         self.command_retried = false;
+        self.forget_sent_sound();
         self.queued_command = Some(if resume {
             PlaybackCommand::Play
         } else {
@@ -808,9 +851,62 @@ impl StreamPlayer {
         if let Some(webview) = &self.webview {
             if resize::set_visible(webview, visible, self.bounds).is_ok() {
                 self.visible.set(visible);
+                if visible {
+                    // A hidden player has no controls the viewer can reach, so
+                    // whatever its sound is now, the remembered one returns.
+                    self.forget_sent_sound();
+                }
             } else if let Ok(mut failure) = self.failure.lock() {
                 *failure = Some("The stream player stopped responding.".into());
             }
+        }
+    }
+
+    /// Start with the viewer's remembered sound and remember what they change
+    /// in the provider's own controls. For a player that plays on its own: a
+    /// second video beside it keeps the page's muted start.
+    pub fn follow_sound(&mut self, store: crate::stream_sound::Store) {
+        self.sound = Some(SoundLink {
+            store,
+            sent: Cell::new(None),
+        });
+    }
+
+    fn forget_sent_sound(&self) {
+        if let Some(link) = &self.sound {
+            link.sent.set(None);
+        }
+    }
+
+    fn keep_sound(&self, visible: bool) {
+        let Some(link) = &self.sound else {
+            return;
+        };
+        if !visible {
+            return;
+        }
+        match sound_step(link.store.get(), link.sent.get(), &self.playback_state()) {
+            SoundStep::Ask(sound) => {
+                #[cfg(test)]
+                self.asked.set(self.asked.get() + 1);
+                if let Some(webview) = &self.webview {
+                    // An older player page has no `sound` and keeps its muted start.
+                    let _ = webview.evaluate_script(&format!(
+                        "window.brickMedia?.sound?.({})",
+                        sound.arguments()
+                    ));
+                }
+                link.sent.set(Some((sound, Instant::now())));
+            }
+            SoundStep::Keep(sound) => {
+                let asked = link
+                    .sent
+                    .get()
+                    .map_or_else(Instant::now, |(_, asked)| asked);
+                link.sent.set(Some((sound, asked)));
+                link.store.set(sound);
+            }
+            SoundStep::Nothing => (),
         }
     }
     pub fn is_fullscreen(&self) -> bool {
@@ -942,6 +1038,7 @@ impl StreamPlayer {
                     .evaluate_script(&format!("if(window.brickMedia) window.brickMedia.{call}"));
             }
         }
+        self.keep_sound(visible);
         // Wry queues scripts during navigation without retaining their callbacks.
         // Wait for this document to load before requesting a result.
         if !self.loaded.load(Ordering::Relaxed) {
@@ -2727,6 +2824,7 @@ mod tests {
                 pending_seek: None,
                 pending_playback: None,
                 command_retried: false,
+                sound: None,
                 asked: Cell::new(0),
                 capture: capture::Controller::default(),
                 fullscreen: fullscreen::Controller::new(&egui::Context::default()),
@@ -2818,6 +2916,7 @@ mod tests {
                 pending_seek: None,
                 pending_playback: None,
                 command_retried: false,
+                sound: None,
                 asked: Cell::new(0),
                 capture: capture::Controller::default(),
                 fullscreen: fullscreen::Controller::new(&egui::Context::default()),
@@ -2864,6 +2963,161 @@ mod tests {
         }
 
         pub(crate) const PAUSE_GRACE: Duration = COMMAND_RETRY_AFTER;
+
+        /// The page's sound report, read just now.
+        fn report_sound(&mut self, muted: Option<bool>, volume: Option<f64>) {
+            // A later clock reading than the request this report answers.
+            std::thread::sleep(Duration::from_millis(2));
+            let mut state = self.playback_state.lock().unwrap();
+            state.muted = muted;
+            state.volume = volume;
+            state.mark_polled_now();
+        }
+    }
+
+    fn sound(muted: bool, volume: Option<u8>) -> Sound {
+        Sound { muted, volume }
+    }
+
+    #[test]
+    fn sound_report_fields_are_optional_and_a_stray_volume_keeps_the_state() {
+        let old: PlaybackState =
+            serde_json::from_str(r#"{"ready":true,"seconds":1.0,"playing":true}"#).unwrap();
+        assert_eq!((old.muted, old.volume), (None, None));
+        let new: PlaybackState =
+            serde_json::from_str(r#"{"ready":true,"seconds":1.0,"muted":false,"volume":37}"#)
+                .unwrap();
+        assert_eq!((new.muted, new.volume), (Some(false), Some(37.0)));
+        let stray: PlaybackState =
+            serde_json::from_str(r#"{"ready":true,"seconds":1.0,"muted":true,"volume":1e9}"#)
+                .unwrap();
+        assert!(stray.ready);
+        assert_eq!(
+            Sound::heard(stray.muted.unwrap(), stray.volume, Some(40)),
+            sound(true, Some(40))
+        );
+    }
+
+    #[test]
+    fn sound_is_asked_of_a_ready_page_and_only_a_later_report_is_the_viewers() {
+        let wanted = sound(false, Some(37));
+        let mut state = PlaybackState::default();
+        assert_eq!(sound_step(wanted, None, &state), SoundStep::Nothing);
+        state.ready = true;
+        assert_eq!(sound_step(wanted, None, &state), SoundStep::Ask(wanted));
+        // Another player changed the remembered sound since this page was asked.
+        let earlier = Instant::now();
+        assert_eq!(
+            sound_step(wanted, Some((sound(true, Some(37)), earlier)), &state),
+            SoundStep::Ask(wanted)
+        );
+        // Asked, and the page has not reported a sound yet.
+        state.mark_polled_now();
+        let asked = Instant::now();
+        assert_eq!(
+            sound_step(wanted, Some((wanted, asked)), &state),
+            SoundStep::Nothing
+        );
+        // A report read before the request is the page's muted start, not a choice.
+        state.muted = Some(true);
+        state.volume = Some(50.0);
+        state.mark_polled_at(asked - Duration::from_millis(50));
+        assert_eq!(
+            sound_step(wanted, Some((wanted, asked)), &state),
+            SoundStep::Nothing
+        );
+        state.mark_polled_at(asked + Duration::from_millis(1));
+        assert_eq!(
+            sound_step(wanted, Some((wanted, asked)), &state),
+            SoundStep::Keep(sound(true, Some(50)))
+        );
+        state.muted = Some(false);
+        state.volume = Some(37.0);
+        assert_eq!(
+            sound_step(wanted, Some((wanted, asked)), &state),
+            SoundStep::Nothing
+        );
+    }
+
+    #[test]
+    fn a_following_player_starts_with_the_remembered_sound_and_remembers_changes() {
+        let store = crate::stream_sound::Store::in_memory();
+        store.set(sound(false, Some(60)));
+        let mut player = StreamPlayer::detached();
+        player.follow_sound(store.clone());
+        player.report(true, false, false);
+        player.keep_sound(true);
+        assert_eq!(
+            player.asked(),
+            0,
+            "a page that is not ready is asked nothing"
+        );
+        player.report(true, true, true);
+        player.keep_sound(true);
+        player.keep_sound(true);
+        assert_eq!(player.asked(), 1, "the remembered sound is asked for once");
+        // The page confirms it, then the viewer turns it down and mutes.
+        player.report_sound(Some(false), Some(60.0));
+        player.keep_sound(true);
+        assert_eq!(store.get(), sound(false, Some(60)));
+        player.report_sound(Some(true), Some(25.0));
+        player.keep_sound(true);
+        assert_eq!(store.get(), sound(true, Some(25)));
+        assert_eq!(player.asked(), 1, "following the viewer asks nothing more");
+    }
+
+    #[test]
+    fn a_hidden_players_sound_is_never_taken_as_the_viewers_and_showing_restores_it() {
+        let store = crate::stream_sound::Store::in_memory();
+        let mut player = StreamPlayer::detached();
+        player.follow_sound(store.clone());
+        player.report(true, true, true);
+        player.keep_sound(true);
+        player.report_sound(Some(false), Some(80.0));
+        player.keep_sound(true);
+        assert_eq!(store.get(), sound(false, Some(80)));
+        // Hidden: whatever the provider does to its sound is not a choice.
+        player.report(false, true, false);
+        player.report_sound(Some(true), Some(80.0));
+        player.keep_sound(false);
+        assert_eq!(store.get(), sound(false, Some(80)));
+        assert_eq!(player.asked(), 1);
+        // Shown again: the remembered sound is asked for before any report counts.
+        player.report(true, true, true);
+        player.forget_sent_sound();
+        player.keep_sound(true);
+        assert_eq!(player.asked(), 2);
+        assert_eq!(store.get(), sound(false, Some(80)));
+        player.report_sound(Some(false), Some(80.0));
+        player.keep_sound(true);
+        assert_eq!(player.asked(), 2);
+    }
+
+    #[test]
+    fn two_following_players_share_one_sound_and_a_plain_player_is_left_muted() {
+        let store = crate::stream_sound::Store::in_memory();
+        let mut first = StreamPlayer::detached();
+        let mut second = StreamPlayer::detached();
+        let mut beside = StreamPlayer::detached();
+        first.follow_sound(store.clone());
+        second.follow_sound(store.clone());
+        for player in [&mut first, &mut second, &mut beside] {
+            player.report(true, true, true);
+            player.keep_sound(true);
+        }
+        assert_eq!((first.asked(), second.asked(), beside.asked()), (1, 1, 0));
+        first.report_sound(Some(true), Some(10.0));
+        first.keep_sound(true);
+        assert_eq!(store.get(), sound(true, Some(10)));
+        // The other player still shows its older sound: it is asked, not believed.
+        second.report_sound(Some(false), Some(50.0));
+        second.keep_sound(true);
+        assert_eq!(store.get(), sound(true, Some(10)));
+        assert_eq!(second.asked(), 2);
+        beside.report_sound(Some(false), Some(90.0));
+        beside.keep_sound(true);
+        assert_eq!(store.get(), sound(true, Some(10)));
+        assert_eq!(beside.asked(), 0);
     }
 
     #[test]

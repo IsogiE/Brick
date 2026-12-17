@@ -410,4 +410,275 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(*result.lock().unwrap(), Ok(true));
     }
+
+    /// A real view under the real player's polling, with a stand-in for the
+    /// provider: a muted, playing media element in a frame from another
+    /// origin, as the providers' players are. Checked: it plays muted without
+    /// a click; the remembered sound reaches it and playback goes on with the
+    /// sound on, still without a click; and a change made in the frame, as
+    /// the viewer makes one in the provider's controls, is remembered. The
+    /// page here is a fixture: the real player page is the server's.
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires a native display and media runtime"]
+    fn native_player_takes_the_remembered_sound_and_remembers_the_viewers() {
+        run_native_sound();
+    }
+
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub(crate) fn run_native_sound() {
+        use crate::stream_sound::{Sound, Store};
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+
+        const REMEMBERED: Sound = Sound {
+            muted: false,
+            volume: Some(40),
+        };
+        const CHOSEN: Sound = Sound {
+            muted: true,
+            volume: Some(25),
+        };
+        // Twenty seconds of silence, built in the page: no file, no network.
+        const PROVIDER: &str = r#"<!doctype html><audio id="media" loop muted></audio><script>
+          const b=new ArrayBuffer(44+320000),d=new DataView(b),s=(o,t)=>[...t].forEach((c,i)=>d.setUint8(o+i,c.charCodeAt(0)));
+          s(0,'RIFF');d.setUint32(4,b.byteLength-8,true);s(8,'WAVE');s(12,'fmt ');d.setUint32(16,16,true);d.setUint16(20,1,true);d.setUint16(22,1,true);d.setUint32(24,8000,true);d.setUint32(28,16000,true);d.setUint16(32,2,true);d.setUint16(34,16,true);s(36,'data');d.setUint32(40,320000,true);
+          media.src=URL.createObjectURL(new Blob([b],{type:'audio/wav'}));media.play().catch(()=>{});
+          let applied=0,last=-1,moved=0;
+          addEventListener('message',e=>{
+            if(e.source!==parent||!e.data)return;
+            if(e.data.kind==='sound'){if(e.data.volume!==null)media.volume=e.data.volume/100;media.muted=e.data.muted;applied=e.data.serial;}
+            if(e.data.kind==='viewer'){media.volume=e.data.volume/100;media.muted=e.data.muted;}
+          });
+          setInterval(()=>{
+            const now=performance.now();
+            if(media.currentTime!==last){last=media.currentTime;moved=now;}
+            parent.postMessage({kind:'media',seconds:media.currentTime,playing:!media.paused&&now-moved<500,muted:media.muted,volume:Math.round(media.volume*100),applied},'*');
+          },50);
+          </script>"#;
+        const WRAPPER: &str = r#"<!doctype html><body style="margin:0;background:#123"><iframe id="frame" src="__PROVIDER__/provider" allow="autoplay" style="width:100%;height:100%;border:0"></iframe><script>
+          let latest=null,asked=null,serial=0;
+          const frame=document.getElementById('frame');
+          addEventListener('message',e=>{if(e.origin==='__PROVIDER__'&&e.source===frame.contentWindow&&e.data&&e.data.kind==='media')latest=e.data;});
+          window.viewerChooses=(muted,volume)=>frame.contentWindow.postMessage({kind:'viewer',muted,volume},'__PROVIDER__');
+          window.brickMedia={play(){},pause(){},seek(){},
+            sound:(muted,volume)=>{asked=++serial;frame.contentWindow.postMessage({kind:'sound',serial:asked,muted,volume},'__PROVIDER__');},
+            state:()=>{const heard=latest&&asked!==null&&latest.applied>=asked;
+              return{ready:!!latest,seconds:latest?latest.seconds:0,playing:!!latest&&latest.playing,buffering:false,
+                muted:heard?latest.muted:undefined,volume:heard?latest.volume:undefined};}};
+          </script>"#;
+
+        struct App {
+            player: Option<super::super::StreamPlayer>,
+            store: Store,
+            port: u16,
+            started: Instant,
+            phase: usize,
+            phase_at: Instant,
+            outcome: Arc<Mutex<Result<bool, String>>>,
+        }
+        impl App {
+            fn next(&mut self) {
+                self.phase += 1;
+                self.phase_at = Instant::now();
+            }
+            fn finish(&mut self, ctx: &egui::Context, outcome: Result<bool, String>) {
+                *self.outcome.lock().unwrap() = outcome;
+                self.phase = usize::MAX;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        impl eframe::App for App {
+            fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+                super::super::pump_events();
+                let ctx = ui.ctx().clone();
+                if self.phase == usize::MAX {
+                    return;
+                }
+                if self.player.is_none() {
+                    #[cfg(target_os = "linux")]
+                    super::super::initialize_gtk().unwrap();
+                    let loaded = Arc::new(AtomicBool::new(false));
+                    let (finished, page_ctx) = (loaded.clone(), ctx.clone());
+                    // The two settings the real player gives its view for sound.
+                    let view = wry::WebViewBuilder::new()
+                        .with_incognito(true)
+                        .with_autoplay(true)
+                        .with_on_page_load_handler(move |event, _| {
+                            if matches!(event, wry::PageLoadEvent::Finished) {
+                                finished.store(true, Ordering::Relaxed);
+                                page_ctx.request_repaint();
+                            }
+                        })
+                        .with_bounds(super::super::wry_bounds([20, 40, 640, 360]))
+                        .with_url(format!("http://127.0.0.1:{}/wrapper", self.port))
+                        .build_as_child(frame)
+                        .unwrap();
+                    #[cfg(target_os = "linux")]
+                    {
+                        use webkit2gtk::{SettingsExt, WebViewExt};
+                        use wry::WebViewExtUnix;
+                        let settings = view.webview().settings().unwrap();
+                        settings.set_media_playback_requires_user_gesture(false);
+                        settings.set_hardware_acceleration_policy(
+                            webkit2gtk::HardwareAccelerationPolicy::Never,
+                        );
+                    }
+                    let mut player = super::super::StreamPlayer::detached();
+                    player.webview = Some(view);
+                    player.loaded = loaded;
+                    player.created = Instant::now();
+                    player.queued_command = None;
+                    self.player = Some(player);
+                }
+                let player = self.player.as_mut().unwrap();
+                player.poll_playback(&ctx);
+                let state = player.playback_state();
+                let (heard, fresh) = (
+                    state
+                        .muted
+                        .map(|muted| Sound::heard(muted, state.volume, None)),
+                    state.is_fresh(),
+                );
+                if self.started.elapsed() > Duration::from_secs(40) {
+                    let reason = format!(
+                        "Sound phase {} timed out: ready {}, playing {}, heard {heard:?}, kept {:?}",
+                        self.phase,
+                        state.ready,
+                        state.playing,
+                        self.store.get()
+                    );
+                    self.finish(&ctx, Err(reason));
+                    return;
+                }
+                match self.phase {
+                    // The muted start plays without a click, as it does today.
+                    0 => {
+                        if !(fresh && state.playing) {
+                            self.phase_at = Instant::now();
+                        } else if self.phase_at.elapsed() > Duration::from_secs(1) {
+                            if heard.is_some() {
+                                self.finish(&ctx, Err("a sound was reported unasked".into()));
+                                return;
+                            }
+                            player.follow_sound(self.store.clone());
+                            self.next();
+                        }
+                    }
+                    // The remembered sound reaches the frame.
+                    1 => {
+                        if heard == Some(REMEMBERED) {
+                            self.next();
+                        }
+                    }
+                    // Playback goes on with the sound on, and nothing is kept
+                    // that the viewer did not choose.
+                    2 => {
+                        if fresh && !state.playing {
+                            self.finish(
+                                &ctx,
+                                Err("playback stopped when the sound came on".into()),
+                            );
+                        } else if self.store.get() != REMEMBERED {
+                            self.finish(&ctx, Err("the sound changed by itself".into()));
+                        } else if self.phase_at.elapsed() > Duration::from_secs(3) {
+                            player
+                                .webview
+                                .as_ref()
+                                .unwrap()
+                                .evaluate_script(&format!(
+                                    "window.viewerChooses({})",
+                                    CHOSEN.arguments()
+                                ))
+                                .unwrap();
+                            self.next();
+                        }
+                    }
+                    // The viewer's change in the frame is remembered.
+                    _ => {
+                        if self.store.get() == CHOSEN {
+                            eprintln!(
+                                "sound: muted start played, {REMEMBERED:?} applied without a click and kept playing, {CHOSEN:?} remembered after {:?}",
+                                self.phase_at.elapsed()
+                            );
+                            self.finish(&ctx, Ok(true));
+                        }
+                    }
+                }
+                ctx.request_repaint_after(Duration::from_millis(33));
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let server_stopped = stopped.clone();
+        let wrapper = WRAPPER.replace("__PROVIDER__", &format!("http://localhost:{port}"));
+        let server = std::thread::spawn(move || {
+            while !server_stopped.load(Ordering::Relaxed) {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                let _ = socket.set_nonblocking(false);
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(1)));
+                let mut request = [0u8; 4096];
+                let count = socket.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..count]);
+                let (status, body) = if request.starts_with("GET /wrapper ") {
+                    ("200 OK", wrapper.as_str())
+                } else if request.starts_with("GET /provider ") {
+                    ("200 OK", PROVIDER)
+                } else {
+                    ("404 Not Found", "")
+                };
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let store = Store::in_memory();
+        store.set(REMEMBERED);
+        let outcome = Arc::new(Mutex::new(Ok(false)));
+        let result = outcome.clone();
+        eframe::run_native(
+            "Brick player sound test",
+            eframe::NativeOptions {
+                viewport: egui::ViewportBuilder::default().with_inner_size([980.0, 600.0]),
+                event_loop_builder: Some(Box::new(|builder| {
+                    #[cfg(target_os = "linux")]
+                    {
+                        use winit::platform::x11::EventLoopBuilderExtX11 as _;
+                        builder.with_x11().with_any_thread(true);
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        use winit::platform::windows::EventLoopBuilderExtWindows as _;
+                        builder.with_any_thread(true);
+                    }
+                })),
+                ..Default::default()
+            },
+            Box::new(move |_| {
+                Ok(Box::new(App {
+                    player: None,
+                    store,
+                    port,
+                    started: Instant::now(),
+                    phase: 0,
+                    phase_at: Instant::now(),
+                    outcome,
+                }))
+            }),
+        )
+        .unwrap();
+        stopped.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        assert_eq!(*result.lock().unwrap(), Ok(true));
+    }
 }
