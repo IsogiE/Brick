@@ -9,10 +9,12 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let case = args
         .next()
-        .expect("Choose resize, overlays, fullscreen, or content");
+        .expect("Choose resize, rest, sound, overlays, fullscreen, or content");
     assert!(args.next().is_none(), "Run one native case per process");
     match case.as_str() {
         "resize" => stream_player::resize::tests::run_native_resize(),
+        "rest" => stream_player::resize::tests::run_native_rest(),
+        "sound" => stream_player::resize::tests::run_native_sound(),
         "overlays" => stream_player::occlusion::native_tests::run_native_overlays(),
         "fullscreen" => stream_player::fullscreen::tests::run_native_fullscreen(),
         "content" => review_ui::content_review::native_smoke::run_native_content(),

@@ -231,6 +231,8 @@ pub struct CompetitorsUi {
     loaded: Option<String>,
     seek: Option<PlaybackCommand>,
     player: Option<StreamPlayer>,
+    /// The player is paused and hidden for another tab of Brick.
+    kept: bool,
     player_work: Option<Reply<(String, crate::guild::Access, Preferences)>>,
     player_error: Option<String>,
     /// The video and moment the player page was asked for.
@@ -290,6 +292,7 @@ impl Default for CompetitorsUi {
             loaded: None,
             seek: None,
             player: None,
+            kept: false,
             player_work: None,
             player_error: None,
             ended: None,
@@ -806,7 +809,34 @@ fn pull_color(pull: &Pull) -> Color32 {
 }
 
 impl CompetitorsUi {
+    /// Serves a player kept for the member's return from another tab: its
+    /// Pause is only sent once the page is ready, and `poll_playback` keeps
+    /// asking for the frames that takes. Nothing else on this page runs.
+    pub fn rest(&mut self, ctx: &egui::Context) {
+        let Some(player) = &mut self.player else {
+            return;
+        };
+        player.poll_playback(ctx);
+        let waiting = crate::stream_player::pump_events();
+        if player.failure().is_some() || (self.kept && !player.may_stay_hidden(true)) {
+            // Closed as leaving this tab closed it before: the video is asked
+            // for again when they come back.
+            self.stop();
+            return;
+        }
+        // Nothing else asks for frames on another tab. A hidden player is
+        // served at the pace `StreamsUi::repaint_after` gives one, and on
+        // Linux at the visible pace until its Pause is confirmed.
+        let pace = if cfg!(target_os = "linux") && (waiting || !player.resting()) {
+            33
+        } else {
+            500
+        };
+        ctx.request_repaint_after(Duration::from_millis(pace));
+    }
+
     pub fn stop(&mut self) {
+        self.kept = false;
         self.player = None;
         self.player_work = None;
         self.requested = None;
@@ -1430,29 +1460,44 @@ impl CompetitorsUi {
         self.seek_to(pull, at, true);
     }
 
+    /// `keep`: the member is on another tab of Brick. The player is paused and
+    /// hidden as it is while this page has no video to show, and shows the
+    /// same video where it was when they come back.
     pub fn update_player(
         &mut self,
         frame: &eframe::Frame,
         ctx: &egui::Context,
         allowed: bool,
+        keep: bool,
         sessions: &Rc<ProviderSessions>,
     ) {
         let (Some(rect), Some(target), true) = (self.rect, self.target.as_ref(), allowed) else {
+            // On another tab a video stays only while its page is quiet
+            // (`may_stay_hidden`), and is sent its Pause once.
+            let kept = keep
+                && self
+                    .player
+                    .as_ref()
+                    .is_some_and(|player| player.may_stay_hidden(self.kept));
             if let Some(player) = &mut self.player {
-                let _ = player.command(PlaybackCommand::Pause);
+                if !(kept && self.kept) {
+                    let _ = player.command(PlaybackCommand::Pause);
+                }
                 player.set_visible(false);
             }
-            if !allowed {
+            self.kept = kept;
+            if !allowed && !kept {
                 self.stop();
             }
             return;
         };
+        self.kept = false;
         let provider = match target.video.provider {
             competitors::Provider::Twitch => Provider::Twitch,
             competitors::Provider::Youtube => Provider::Youtube,
         };
         if !sessions.ready(&provider) {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            // The sign-in store asks for a frame when it has been read.
             return;
         }
         if let Some(result) = take(&mut self.player_work) {
@@ -1481,7 +1526,10 @@ impl CompetitorsUi {
                             Some(preferences),
                             sessions.clone(),
                         ) {
-                            Ok(player) => self.player = Some(player),
+                            Ok(mut player) => {
+                                player.follow_sound(crate::stream_sound::shared());
+                                self.player = Some(player);
+                            }
                             Err(error) => self.player_error = Some(error),
                         }
                     }
@@ -1515,6 +1563,8 @@ impl CompetitorsUi {
             self.requested = Some((video.key(), seconds));
             self.player_work = Some(spawn(ctx, move |access| {
                 let url = competitors::player_url(access, &video, seconds, autoplay)?;
+                // Read the remembered sound here, off the GUI thread.
+                let _ = crate::stream_sound::shared();
                 Ok((url, access.clone(), Preferences::load()))
             }));
         }
@@ -3638,6 +3688,113 @@ mod tests {
         assert_eq!(ui.streams(), ["Echo", "Tank", "Heals", "Pew", "None"]);
         assert_eq!(ui.stream_role("Heals"), Some(StreamRole::Healer));
         assert_eq!(ui.stream_role("None"), None);
+    }
+
+    #[test]
+    fn a_video_is_kept_for_another_tab_only_while_its_page_is_quiet() {
+        let frame = eframe::Frame::_new_kittest();
+        let ctx = egui::Context::default();
+        let sessions = Rc::new(ProviderSessions::default());
+        let video = competitors::Video {
+            pov: "Guild stream".into(),
+            provider: competitors::Provider::Twitch,
+            id: "123".into(),
+            seconds: 60,
+        };
+        let watching = |ready: bool| {
+            let mut ui = CompetitorsUi::default();
+            let mut player = StreamPlayer::detached();
+            player.report(true, ready, ready);
+            ui.player = Some(player);
+            ui.loaded = Some(video.key());
+            ui.seek = Some(PlaybackCommand::SeekPaused(90.0));
+            ui
+        };
+        let hidden = |ui: &mut CompetitorsUi, playing: bool| {
+            ui.player.as_mut().unwrap().report(false, true, playing);
+        };
+        let asked = |ui: &CompetitorsUi| ui.player.as_ref().unwrap().asked();
+
+        // On another tab of Brick nothing about the video is forgotten, and
+        // its Pause goes out once: a Pause sent again every frame could never
+        // be found unconfirmed.
+        let mut ui = watching(true);
+        ui.update_player(&frame, &ctx, false, true, &sessions);
+        assert!(ui.kept);
+        assert_eq!(asked(&ui), 1);
+        hidden(&mut ui, false);
+        ui.rest(&ctx);
+        ui.update_player(&frame, &ctx, false, true, &sessions);
+        ui.update_player(&frame, &ctx, false, true, &sessions);
+        assert!(ui.player.is_some() && ui.kept);
+        assert_eq!(asked(&ui), 1);
+        assert_eq!(ui.loaded, Some(video.key()));
+        assert!(ui.seek.is_some());
+        // Back on the page the player is the page's again, and the next time
+        // they leave it is paused again.
+        ui.rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(640.0, 360.0),
+        ));
+        ui.target = Some(Target {
+            video: video.clone(),
+            seconds: 60.0,
+            autoplay: false,
+        });
+        ui.update_player(&frame, &ctx, true, false, &sessions);
+        assert!(ui.player.is_some() && !ui.kept);
+        ui.player.as_mut().unwrap().report(true, true, true);
+        let before = asked(&ui);
+        ui.update_player(&frame, &ctx, false, true, &sessions);
+        assert!(ui.kept);
+        assert_eq!(asked(&ui), before + 1);
+        // Its page plays although it is hidden: closed, as leaving the tab
+        // closed it before.
+        hidden(&mut ui, true);
+        ui.rest(&ctx);
+        assert!(ui.player.is_none() && ui.loaded.is_none() && !ui.kept);
+
+        // The same from the frame that draws, whichever comes first.
+        let mut ui = watching(true);
+        ui.update_player(&frame, &ctx, false, true, &sessions);
+        hidden(&mut ui, true);
+        ui.update_player(&frame, &ctx, false, true, &sessions);
+        assert!(ui.player.is_none() && !ui.kept);
+
+        // The page plays on and never confirms the Pause: kept for the time
+        // every command gets, then closed.
+        let mut ui = watching(true);
+        ui.update_player(&frame, &ctx, false, true, &sessions);
+        let player = ui.player.as_mut().unwrap();
+        player.pause_unconfirmed_for(StreamPlayer::PAUSE_GRACE / 2);
+        hidden(&mut ui, true);
+        ui.rest(&ctx);
+        assert!(ui.player.is_some());
+        let player = ui.player.as_mut().unwrap();
+        player.pause_unconfirmed_for(StreamPlayer::PAUSE_GRACE);
+        ui.rest(&ctx);
+        assert!(ui.player.is_none());
+
+        // Something is still asked of the page as they leave, or it is still
+        // opening, or the video was only asked for: closed as before.
+        let mut ui = watching(true);
+        let player = ui.player.as_mut().unwrap();
+        player.pause_unconfirmed_for(Duration::ZERO);
+        ui.update_player(&frame, &ctx, false, true, &sessions);
+        assert!(ui.player.is_none() && ui.loaded.is_none() && ui.seek.is_none());
+        let mut ui = watching(false);
+        ui.update_player(&frame, &ctx, false, true, &sessions);
+        assert!(ui.player.is_none() && ui.loaded.is_none() && ui.seek.is_none());
+        let mut ui = CompetitorsUi::default();
+        ui.loaded = Some(video.key());
+        ui.update_player(&frame, &ctx, false, true, &sessions);
+        assert!(ui.loaded.is_none());
+
+        // Brick's window hidden, or another page of this tab: closed as before.
+        let mut ui = watching(true);
+        ui.update_player(&frame, &ctx, false, true, &sessions);
+        ui.update_player(&frame, &ctx, false, false, &sessions);
+        assert!(ui.player.is_none() && ui.loaded.is_none() && ui.seek.is_none());
     }
 
     #[test]

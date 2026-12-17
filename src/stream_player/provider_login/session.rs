@@ -6,7 +6,7 @@ use std::{
     cell::{Cell, RefCell},
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, OnceLock,
     },
     thread::JoinHandle,
 };
@@ -142,6 +142,34 @@ struct Reply {
     data: ResultData,
 }
 
+/// The worker's side: answer what was loaded, then each job in turn. Every
+/// answer is sent before `wake` is called, and `wake` is also called after a
+/// job that was skipped, because one more may be waiting in `pending` for
+/// that place in the queue.
+fn serve(
+    loaded: Result<Vec<Cookie>, ()>,
+    jobs: mpsc::Receiver<Job>,
+    replies: mpsc::Sender<Reply>,
+    generation: &AtomicU64,
+    mut run: impl FnMut(Operation) -> ResultData,
+    wake: impl Fn(),
+) {
+    let _ = replies.send(Reply {
+        generation: 0,
+        data: ResultData::Loaded(loaded),
+    });
+    wake();
+    while let Ok(job) = jobs.recv() {
+        if job.generation == generation.load(Ordering::SeqCst) {
+            let _ = replies.send(Reply {
+                generation: job.generation,
+                data: run(job.operation),
+            });
+        }
+        wake();
+    }
+}
+
 /// One serialized worker per personal provider. A sign-out generation fences
 /// queued saves before deletion; device reset also uses Store's write fence.
 pub(super) struct Jar {
@@ -157,6 +185,10 @@ pub(super) struct Jar {
     worker: RefCell<Option<JoinHandle<()>>>,
     pending: RefCell<Option<Operation>>,
     last_saved: RefCell<Vec<u8>>,
+    /// Lets the worker ask for a frame when it has answered, so no page has to
+    /// redraw on a timer while it waits (egui: `Context::request_repaint` wakes
+    /// the UI thread when called from another thread).
+    waker: Arc<OnceLock<eframe::egui::Context>>,
 }
 
 impl Jar {
@@ -174,6 +206,16 @@ impl Jar {
             worker: RefCell::new(None),
             pending: RefCell::new(None),
             last_saved: RefCell::new(Vec::new()),
+            waker: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Call before `tick` in a frame. The worker answers first and wakes
+    /// second, so an answer is either read by this frame's `tick` or followed
+    /// by a wake that this call made possible.
+    pub fn wake(&self, ctx: &eframe::egui::Context) {
+        if self.waker.get().is_none() {
+            let _ = self.waker.set(ctx.clone());
         }
     }
 
@@ -193,6 +235,12 @@ impl Jar {
         let (replies, receive) = mpsc::channel();
         let generation = jar.generation.clone();
         let account = account.to_owned();
+        let waker = jar.waker.clone();
+        let wake = move || {
+            if let Some(ctx) = waker.get() {
+                ctx.request_repaint();
+            }
+        };
         jar.ready.set(false);
         jar.worker = RefCell::new(Some(std::thread::spawn(move || {
             let loaded = store.load().map_err(|_| ()).and_then(|bytes| match bytes {
@@ -203,27 +251,15 @@ impl Jar {
                 }
                 None => Ok(Vec::new()),
             });
-            let _ = replies.send(Reply {
-                generation: 0,
-                data: ResultData::Loaded(loaded),
-            });
-            while let Ok(job) = jobs.recv() {
-                if job.generation != generation.load(Ordering::SeqCst) {
-                    continue;
+            let run = |operation| match operation {
+                Operation::Save(mut bytes) => {
+                    let result = store.save(&bytes).map_err(|_| ());
+                    bytes.fill(0);
+                    ResultData::Saved(result)
                 }
-                let data = match job.operation {
-                    Operation::Save(mut bytes) => {
-                        let result = store.save(&bytes).map_err(|_| ());
-                        bytes.fill(0);
-                        ResultData::Saved(result)
-                    }
-                    Operation::Clear => ResultData::Cleared(store.remove().map_err(|_| ())),
-                };
-                let _ = replies.send(Reply {
-                    generation: job.generation,
-                    data,
-                });
-            }
+                Operation::Clear => ResultData::Cleared(store.remove().map_err(|_| ())),
+            };
+            serve(loaded, jobs, replies, &generation, run, wake);
         })));
         jar.send = Some(send);
         jar.replies = Some(receive);
@@ -365,6 +401,49 @@ impl Drop for Jar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_worker_wakes_brick_after_each_answer_and_after_a_skipped_job() {
+        let (send, jobs) = mpsc::sync_channel::<Job>(1);
+        let (replies, receive) = mpsc::channel::<Reply>();
+        let generation = Arc::new(AtomicU64::new(1));
+        // What had been answered each time Brick was woken.
+        let woken = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let worker = {
+            let (generation, woken) = (generation.clone(), woken.clone());
+            std::thread::spawn(move || {
+                let wake = || {
+                    woken.lock().unwrap().push(receive.try_recv().ok().map(
+                        |reply| match reply.data {
+                            ResultData::Loaded(_) => "loaded",
+                            ResultData::Saved(_) => "saved",
+                            ResultData::Cleared(_) => "cleared",
+                        },
+                    ));
+                };
+                let run = |operation| match operation {
+                    Operation::Save(_) => ResultData::Saved(Ok(())),
+                    Operation::Clear => ResultData::Cleared(Ok(())),
+                };
+                serve(Ok(Vec::new()), jobs, replies, &generation, run, wake);
+            })
+        };
+        let job = |generation, operation| Job {
+            generation,
+            operation,
+        };
+        send.send(job(1, Operation::Save(Vec::new()))).unwrap();
+        // A save queued before a sign-out is skipped, and still wakes Brick.
+        send.send(job(0, Operation::Save(Vec::new()))).unwrap();
+        send.send(job(1, Operation::Clear)).unwrap();
+        drop(send);
+        worker.join().unwrap();
+        assert_eq!(
+            *woken.lock().unwrap(),
+            [Some("loaded"), Some("saved"), None, Some("cleared")]
+        );
+    }
+
     #[test]
     #[ignore = "requires a disposable profile and protected credential storage"]
     fn protected_viewing_session_survives_restart_and_sign_out_wins_over_saves() {

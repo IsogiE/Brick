@@ -120,6 +120,7 @@ impl ProviderSessions {
             return;
         }
         for jar in &self.jars {
+            jar.wake(ctx);
             jar.tick();
         }
         let contexts = self.contexts.borrow().clone();
@@ -136,9 +137,6 @@ impl ProviderSessions {
                 context.poll_session(ctx);
             }
             ctx.request_repaint_after(std::time::Duration::from_secs(2));
-        }
-        if self.jars.iter().any(|jar| !jar.ready()) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
 
