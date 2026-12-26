@@ -1,0 +1,1 @@
+A file whose detached signatures the update-runtime tests verify.

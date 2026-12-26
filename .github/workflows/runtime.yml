@@ -2,9 +2,11 @@ name: Linux runtime
 
 # Builds the prebuilt WebKitGTK runtime that Linux CI and releases install
 # (packaging/linux/build-runtime-artifact.sh), attests it and, when asked,
-# publishes it as an immutable release in Brick-Releases. Run it by hand only
-# when the WebKitGTK version in that script changes; then pin the printed
-# size and SHA-256 in packaging/linux/runtime.lock.json in a pull request.
+# publishes it as an immutable release in Brick-Releases. runtime-update.yml
+# starts it after it changes the WebKitGTK version in that script, and is
+# started again from here to pin the published runtime. After changing the
+# version by hand (a new feature series), run this with Publish on; the pin
+# then follows the same way.
 
 on:
   workflow_dispatch:
@@ -131,4 +133,37 @@ jobs:
           gh release edit "$TAG" --repo IsogiE/Brick-Releases --draft=false --latest=false
           immutable="$(gh api "repos/IsogiE/Brick-Releases/releases/tags/$TAG" --jq .immutable)"
           [[ "$immutable" == true ]] || { echo "::error::$TAG did not become immutable"; exit 1; }
-          echo "Published $TAG. Pin runtime.lock.json from the build job's artifact." >> "$GITHUB_STEP_SUMMARY"
+          echo "Published $TAG. runtime-update.yml pins it in packaging/linux/runtime.lock.json." >> "$GITHUB_STEP_SUMMARY"
+
+  # Only this job's token can start a workflow.
+  pin:
+    name: Continue the WebKitGTK update
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start runtime-update.yml on main to pin the published runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run runtime-update.yml --repo "$GITHUB_REPOSITORY" --ref main
+
+  report:
+    name: Report a failed build
+    needs: [build, publish]
+    if: ${{ failure() && inputs.publish }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report to the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/tracking-issue.sh report "The Linux runtime build or its publication failed, so the WebKitGTK update has stopped. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

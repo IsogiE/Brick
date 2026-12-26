@@ -2,3 +2,5 @@
 vendor/eframe-0.34.3/** -text
 security/eframe-*.patch -text
 security/licenses/eframe-LICENSE-* -text
+security/webkitgtk-release-keys.asc -text
+tests/fixtures/signed-file/** -text
