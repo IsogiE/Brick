@@ -8,11 +8,17 @@ name: WebKitGTK update
 # starts it again once a runtime is published. A new feature series (2.56.0
 # after 2.54.x) is not applied here; the daily monitor reports it as before.
 #
+# This is on only while the repository has the WEBKITGTK_UPDATE_TOKEN secret
+# (README.md says how to create it). GitHub holds the checks of a pull request
+# that a workflow's own token opened until a person approves them, so the two
+# pull requests are opened with that token; it can open and edit pull requests
+# and nothing else. Without the secret the apply job changes nothing, and the
+# daily monitor fails on a new release so that a person does the update.
+#
 # Both pull requests are merged only after the required Linux and Windows
 # checks pass. GitHub starts no workflows for a push made with the Actions
 # token, so a merge made here does not run Release and never publishes a Brick
-# version. This workflow needs "Allow GitHub Actions to create and approve pull
-# requests" in the repository's Actions settings.
+# version.
 
 on:
   workflow_dispatch:
@@ -67,8 +73,8 @@ jobs:
     timeout-minutes: 300
     permissions:
       contents: write       # the update branch and the merge
-      pull-requests: write  # the pull request
-      actions: write        # start CI on the branch, and the runtime build
+      pull-requests: write  # close an earlier attempt's pull request, and merge
+      actions: write        # start the runtime build
       checks: read          # the Linux and Windows results
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -81,6 +87,7 @@ jobs:
       - name: Open, test and merge the pull request, or start the runtime build
         env:
           GH_TOKEN: ${{ github.token }}
+          UPDATE_TOKEN: ${{ secrets.WEBKITGTK_UPDATE_TOKEN }}
           STAGE: ${{ needs.plan.outputs.stage }}
           VERSION: ${{ needs.plan.outputs.version }}
           SHA256: ${{ needs.plan.outputs.sha256 }}

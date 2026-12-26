@@ -5,7 +5,9 @@
 //   pin     a pull request that pins the published runtime
 // runtime-update.yml runs `plan` with a read-only token and `apply` with one
 // that may write. Each run reads the current state again, so it can start at
-// any step, and repeating a finished step changes nothing.
+// any step, and repeating a finished step changes nothing. `apply` needs the
+// repository's update token to open its pull requests (see `land` below);
+// without that secret it does nothing and the update stays a person's job.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -26,8 +28,8 @@ const VERSION = /^2\.\d+\.\d+$/, SHA256 = /^[a-f0-9]{64}$/, FINGERPRINT = /^[A-F
 // ci.yml limits each required job to 60 minutes; the rest is time in the queue.
 const CHECKS_MINUTES = 90;
 const runtimeTag = version => `runtime-webkitgtk-${version}-ubuntu24.04-amd64-r1`;
-// curl and gpgv read downloaded bytes, so they run without the GitHub token.
-const withoutToken = () => { const { GH_TOKEN, GITHUB_TOKEN, ...env } = process.env; return env; };
+// curl and gpgv read downloaded bytes, so they run without the GitHub tokens.
+const withoutToken = () => { const { GH_TOKEN, GITHUB_TOKEN, UPDATE_TOKEN, ...env } = process.env; return env; };
 
 // The WebKitGTK release that build-runtime-artifact.sh builds.
 export function sourcePin(script) {
@@ -117,12 +119,14 @@ function verifySource(version) {
   return verifySignedFile(file, `${file}.asc`, KEYS, directory);
 }
 
-// `gh api`, as plan-release.mjs calls it. The tests pass their own.
-function github(endpoint, { method = 'GET', body } = {}) {
+// `gh api`, as plan-release.mjs calls it, with the workflow's own token or with
+// the one given. The tests pass their own.
+const github = token => (endpoint, { method = 'GET', body } = {}) => {
   const output = execFileSync('gh', ['api', '--method', method, endpoint, ...(body ? ['--input', '-'] : [])],
-    { encoding: 'utf8', input: body ? JSON.stringify(body) : '', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 });
+    { encoding: 'utf8', input: body ? JSON.stringify(body) : '', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024,
+      env: token ? { ...process.env, GH_TOKEN: token } : process.env });
   return output.trim() ? JSON.parse(output) : null;
-}
+};
 function found(gh, endpoint) {
   try { return gh(endpoint); } catch (error) {
     if (/HTTP 404/.test(`${error.stderr || ''}`)) return null;
@@ -135,7 +139,7 @@ async function plan() {
   const pinned = JSON.parse(readFileSync(new URL(`../${LOCK}`, import.meta.url), 'utf8')).version;
   const source = sourcePin(readFileSync(new URL(`../${SCRIPT}`, import.meta.url), 'utf8'));
   const step = planUpdate({ pinned, building: source.version, releases: await text('https://webkitgtk.org/releases/'),
-    published: Boolean(found(github, `repos/${RELEASES_REPO}/releases/tags/${runtimeTag(source.version)}`)) });
+    published: Boolean(found(github(), `repos/${RELEASES_REPO}/releases/tags/${runtimeTag(source.version)}`)) });
   if (step.stage !== 'none') {
     Object.assign(step, verifySource(step.version));
     assert(step.stage === 'source' || step.sha256 === source.sha256,
@@ -153,10 +157,17 @@ function startBuild(gh, version) {
 }
 
 // One commit on a branch cut from main, a pull request, the required checks and
-// a squash merge. GitHub starts no pull request workflows for changes made with
-// the Actions token, so CI is started on the branch directly. Main requires an
-// up-to-date branch: when main moves first, the branch is cut again.
-async function land({ gh, wait }, { branch, title, body, edit }) {
+// a squash merge. GitHub counts a workflow job as a required check only when
+// its run came from an event such as `pull_request`, and it holds those runs
+// for a person's approval when the Actions token opened the pull request or
+// pushed to it; a pull request opened with a personal access token or a GitHub
+// App token runs them at once (GitHub's "Troubleshooting required status
+// checks" and "Triggering a workflow from a workflow"). So `open`, the only
+// call made with the update token, opens the pull request after its branch is
+// complete, and nothing pushes to an open pull request: when main moves first,
+// or an earlier attempt left a pull request behind, that one is closed, the
+// branch is cut again from main and a new pull request is opened.
+async function land({ gh, open, wait }, { branch, title, body, edit }) {
   const mainSha = () => gh(`${repo}/git/ref/heads/main`).object.sha;
   for (let attempt = 1; ; attempt++) {
     const base = mainSha();
@@ -167,14 +178,15 @@ async function land({ gh, wait }, { branch, title, body, edit }) {
       assert(ahead.ahead_by === 0 || (ahead.ahead_by === 1 && ahead.commits[0].commit.message === title),
         `${branch} has changes this update did not make. Merge or delete that branch.`);
     }
+    const replaced = gh(`${repo}/pulls?state=open&base=main&head=${SOURCE_REPO.split('/')[0]}:${branch}`).map(pull => pull.number);
+    for (const number of replaced) gh(`${repo}/pulls/${number}`, { method: 'PATCH', body: { state: 'closed' } });
     const tree = gh(`${repo}/git/trees`, { method: 'POST', body: { base_tree: gh(`${repo}/git/commits/${base}`).tree.sha,
       tree: Object.entries(files).map(([path, content]) => ({ path, mode: '100644', type: 'blob', content })) } }).sha;
     const head = gh(`${repo}/git/commits`, { method: 'POST', body: { message: title, tree, parents: [base] } }).sha;
     if (existing) gh(`${repo}/git/refs/heads/${branch}`, { method: 'PATCH', body: { sha: head, force: true } });
     else gh(`${repo}/git/refs`, { method: 'POST', body: { ref: `refs/heads/${branch}`, sha: head } });
-    const pull = gh(`${repo}/pulls?state=open&base=main&head=${SOURCE_REPO.split('/')[0]}:${branch}`)[0]
-      ?? gh(`${repo}/pulls`, { method: 'POST', body: { title, body, head: branch, base: 'main' } });
-    gh(`${repo}/actions/workflows/ci.yml/dispatches`, { method: 'POST', body: { ref: branch, inputs: { pull_request: String(pull.number) } } });
+    const pull = open(`${repo}/pulls`, { method: 'POST', body: { title, head: branch, base: 'main',
+      body: replaced.length ? `${body}\n\nReplaces ${replaced.map(number => `#${number}`).join(', ')}.` : body } });
     console.log(`Waiting for the checks on ${pull.html_url} at ${head}.`);
     const deadline = Date.now() + CHECKS_MINUTES * 60_000;
     let state;
@@ -194,20 +206,22 @@ async function land({ gh, wait }, { branch, title, body, edit }) {
 }
 
 // `step` is what `plan` found: the stage, the release and its verified source.
-export async function apply({ stage, version, sha256, signer, run }, { gh = github, wait = sleep } = {}) {
+// `gh` calls GitHub with the workflow's own token and `open` with the update token.
+export async function apply({ stage, version, sha256, signer, run }, { gh = github(), open, wait = sleep } = {}) {
   assert(['source', 'build', 'pin'].includes(stage) && VERSION.test(version || '') && SHA256.test(sha256 || '') && FINGERPRINT.test(signer || ''),
     'Invalid update plan');
+  assert(typeof open === 'function', 'The update token is missing');
   const verified = `\`webkitgtk-${version}.tar.xz\` from webkitgtk.org has SHA-256 \`${sha256}\`, and its OpenPGP signature verified with gpgv `
     + `against \`security/webkitgtk-release-keys.asc\` (signing key ${signer}).`;
   const branch = `automatic-webkitgtk-${version}-${stage}`;
   if (stage === 'source') {
-    await land({ gh, wait }, { branch, title: `Linux runtime: build WebKitGTK ${version}`,
+    await land({ gh, open, wait }, { branch, title: `Linux runtime: build WebKitGTK ${version}`,
       body: `Automatic update, made by ${run}.\n\nWebKitGTK ${version} is a newer release of the stable series the Linux runtime is built from. ${verified}\n\n`
         + 'Once this is merged, the Linux runtime workflow builds and publishes the runtime, and a second pull request pins it.',
       edit: read => ({ [SCRIPT]: editSource(read(SCRIPT), { version, sha256 }) }) });
   } else if (stage === 'pin') {
     const release = gh(`repos/${RELEASES_REPO}/releases/tags/${runtimeTag(version)}`);
-    await land({ gh, wait }, { branch, title: `Pin WebKitGTK runtime ${version}`,
+    await land({ gh, open, wait }, { branch, title: `Pin WebKitGTK runtime ${version}`,
       body: `Automatic update, made by ${run}.\n\nPins the runtime that the Linux runtime workflow published as \`${runtimeTag(version)}\`, `
         + `with the size and SHA-256 GitHub reports for that immutable release. It was built from this source: ${verified}`,
       edit: read => {
@@ -223,8 +237,12 @@ export async function apply({ stage, version, sha256, signer, run }, { gh = gith
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const { STAGE: stage, VERSION: version, SHA256: sha256, SIGNER: signer, GITHUB_SERVER_URL: server, GITHUB_RUN_ID: id } = process.env;
-  const command = { plan, apply: () => apply({ stage, version, sha256, signer, run: `${server}/${SOURCE_REPO}/actions/runs/${id}` }) }[process.argv[2]];
+  const { STAGE: stage, VERSION: version, SHA256: sha256, SIGNER: signer, GITHUB_SERVER_URL: server, GITHUB_RUN_ID: id, UPDATE_TOKEN: token } = process.env;
+  // Only the call that opens a pull request gets the update token.
+  delete process.env.UPDATE_TOKEN;
+  const command = { plan, apply: () => (token
+    ? apply({ stage, version, sha256, signer, run: `${server}/${SOURCE_REPO}/actions/runs/${id}` }, { open: github(token) })
+    : console.log(`::notice::Automatic WebKitGTK updates are off: this repository has no WEBKITGTK_UPDATE_TOKEN secret (see README.md). The next step, ${stage} for ${version}, is left to a person.`)) }[process.argv[2]];
   assert(command, 'Usage: update-runtime.mjs plan|apply');
   await command();
 }

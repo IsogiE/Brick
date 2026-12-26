@@ -6,7 +6,9 @@ name: Linux runtime
 # starts it after it changes the WebKitGTK version in that script, and is
 # started again from here to pin the published runtime. After changing the
 # version by hand (a new feature series), run this with Publish on; the pin
-# then follows the same way.
+# then follows the same way while automatic updates are on (see
+# runtime-update.yml), and is otherwise made by hand in
+# packaging/linux/runtime.lock.json and scripts/check-release-runtime.mjs.
 
 on:
   workflow_dispatch:
@@ -133,7 +135,7 @@ jobs:
           gh release edit "$TAG" --repo IsogiE/Brick-Releases --draft=false --latest=false
           immutable="$(gh api "repos/IsogiE/Brick-Releases/releases/tags/$TAG" --jq .immutable)"
           [[ "$immutable" == true ]] || { echo "::error::$TAG did not become immutable"; exit 1; }
-          echo "Published $TAG. runtime-update.yml pins it in packaging/linux/runtime.lock.json." >> "$GITHUB_STEP_SUMMARY"
+          echo "Published $TAG. runtime-update.yml pins it in packaging/linux/runtime.lock.json while automatic updates are on; otherwise pin it by hand." >> "$GITHUB_STEP_SUMMARY"
 
   # Only this job's token can start a workflow.
   pin:

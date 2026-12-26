@@ -7,9 +7,11 @@ name: Daily monitor
 # again closes it. Release runs the same checks before it builds, so nothing
 # ships while one of these is failing.
 #
-# A newer WebKitGTK release of the pinned stable series is not a failure here:
-# this workflow starts runtime-update.yml, which applies it. Release still
-# refuses to build until that update is pinned.
+# While the repository has the WEBKITGTK_UPDATE_TOKEN secret, a newer WebKitGTK
+# release of the pinned stable series is not a failure here: this workflow
+# starts runtime-update.yml, which applies it. Without the secret that release
+# fails the WebKitGTK check like any other finding, and a person does the
+# update. Either way Release refuses to build until the update is pinned.
 
 on:
   schedule:
@@ -23,8 +25,25 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Only this job reads the secret, and it runs nothing else.
+  automatic:
+    name: See whether automatic updates are on
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      updates: ${{ steps.token.outputs.updates }}
+    steps:
+      - name: Look for the update token
+        id: token
+        env:
+          UPDATES: ${{ secrets.WEBKITGTK_UPDATE_TOKEN != '' }}
+        run: echo "updates=$UPDATES" >> "$GITHUB_OUTPUT"
+
   monitor:
     name: Advisories and runtime updates
+    needs: automatic
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -51,7 +70,15 @@ jobs:
       - name: Check for WebKitGTK releases and advisories
         id: webkit
         continue-on-error: true
-        run: node scripts/check-security-runtimes.mjs --automatic-updates
+        env:
+          AUTOMATIC_UPDATES: ${{ needs.automatic.outputs.updates }}
+        run: |
+          set -euo pipefail
+          if [[ "$AUTOMATIC_UPDATES" == true ]]; then
+            node scripts/check-security-runtimes.mjs --automatic-updates
+          else
+            node scripts/check-security-runtimes.mjs
+          fi
 
       - name: Check Rust security advisories
         id: advisories
