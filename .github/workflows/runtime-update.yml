@@ -11,9 +11,10 @@ name: WebKitGTK update
 # This is on only while the repository has the WEBKITGTK_UPDATE_TOKEN secret
 # (README.md says how to create it). GitHub holds the checks of a pull request
 # that a workflow's own token opened until a person approves them, so the two
-# pull requests are opened with that token; it can open and edit pull requests
-# and nothing else. Without the secret the apply job changes nothing, and the
-# daily monitor fails on a new release so that a person does the update.
+# pull requests are opened with that token. It has only the Pull requests
+# permission, so it cannot push or merge. Without the secret the apply job
+# changes nothing, and the daily monitor fails on a new release so that a
+# person does the update.
 #
 # Both pull requests are merged only after the required Linux and Windows
 # checks pass. GitHub starts no workflows for a push made with the Actions
