@@ -134,12 +134,16 @@ test('the monitor still fails for what the automatic update does not handle', ()
 });
 
 // The GitHub endpoints update-runtime.mjs calls, over a repository kept in
-// memory. Main is protected the way the real one is: a merge needs passing
-// Linux and Windows checks on the head and a branch that is up to date.
+// memory that follows the real one's rules, as GitHub documents them and as
+// the first live runs showed (pull request 187): a merge into main needs an
+// up-to-date branch and passing Linux and Windows checks from a pull request
+// run on the head; that run starts by itself only for a pull request opened
+// with the update token, which may do nothing else; and the Actions token may
+// not open pull requests at all.
 function repository({ building, runs = [] }) {
   const { release, version: next } = pinFixture();
   const paths = ['packaging/linux/build-runtime-artifact.sh', 'packaging/linux/runtime.lock.json', 'scripts/check-release-runtime.mjs'];
-  const github = { trees: {}, commits: {}, refs: {}, pulls: [], checks: {}, started: [], writes: [], next, release };
+  const github = { trees: {}, commits: {}, refs: {}, pulls: [], checks: {}, tested: [], started: [], writes: [], opened: [], next, release };
   let objects = 0;
   const object = () => (++objects).toString(16).padStart(40, '0');
   const commit = (tree, message, parents) => { const sha = object(); github.commits[sha] = { tree, message, parents }; return sha; };
@@ -149,8 +153,16 @@ function repository({ building, runs = [] }) {
   github.refs.main = commit(tree(files), 'main', []);
   github.file = (path, ref = 'main') => github.trees[github.commits[github.refs[ref]].tree][path];
   github.push = message => { github.refs.main = commit(github.commits[github.refs.main].tree, message, [github.refs.main]); };
-  github.finish = (sha, conclusion) => { github.checks[sha] = ['Linux', 'Windows'].map((name, id) => ({ id, name, head_sha: sha, app: { id: 15368 }, status: 'completed', conclusion })); };
+  // The pull request run on `sha` ends; there is none unless a pull request was opened on it with the update token.
+  github.finish = (sha, conclusion) => {
+    assert(github.tested.includes(sha), 'no pull request run tests this commit');
+    github.checks[sha] = ['Linux', 'Windows'].map((name, id) => ({ id, name, head_sha: sha, app: { id: 15368 }, status: 'completed', conclusion }));
+  };
   const refuse = (status, message) => { throw Object.assign(new Error(message), { stderr: `gh: ${message} (HTTP ${status})` }); };
+  const open = branch => github.pulls.filter(pull => pull.state === 'open' && pull.head === branch);
+  // A push to an open pull request with the Actions token would leave its new
+  // head with checks that wait for approval, so the update must never do that.
+  const move = (branch, sha) => { assert.deepEqual(open(branch), [], 'pushed to an open pull request'); github.refs[branch] = sha; };
   const routes = [
     ['GET', /^git\/ref\/heads\/(.+)$/, branch => (github.refs[branch] ? { object: { sha: github.refs[branch] } } : refuse(404, 'Not Found'))],
     ['GET', /^contents\/(.+)\?ref=([a-f0-9]{40})$/, (path, sha) => ({ content: Buffer.from(github.trees[github.commits[sha].tree][path]).toString('base64') })],
@@ -163,37 +175,49 @@ function repository({ building, runs = [] }) {
     ['GET', /^git\/commits\/([a-f0-9]{40})$/, sha => ({ tree: { sha: github.commits[sha].tree } })],
     ['POST', /^git\/trees$/, body => ({ sha: tree({ ...github.trees[body.base_tree], ...Object.fromEntries(body.tree.map(entry => [entry.path, entry.content])) }) })],
     ['POST', /^git\/commits$/, body => ({ sha: commit(body.tree, body.message, body.parents) })],
-    ['POST', /^git\/refs$/, body => { const branch = body.ref.replace('refs/heads/', ''); if (github.refs[branch]) refuse(422, 'Reference already exists'); github.refs[branch] = body.sha; }],
-    ['PATCH', /^git\/refs\/heads\/(.+)$/, (branch, body) => { assert.equal(body.force, true); github.refs[branch] = body.sha; }],
+    ['POST', /^git\/refs$/, body => { const branch = body.ref.replace('refs/heads/', ''); if (github.refs[branch]) refuse(422, 'Reference already exists'); move(branch, body.sha); }],
+    ['PATCH', /^git\/refs\/heads\/(.+)$/, (branch, body) => { assert.equal(body.force, true); move(branch, body.sha); }],
     ['DELETE', /^git\/refs\/heads\/(.+)$/, branch => { delete github.refs[branch]; }],
-    ['GET', /^pulls\?state=open&base=main&head=IsogiE:(.+)$/, branch => github.pulls.filter(pull => pull.state === 'open' && pull.head === branch)],
-    ['POST', /^pulls$/, body => { const pull = { ...body, number: 200 + github.pulls.length, state: 'open', html_url: `https://github.test/pull/${200 + github.pulls.length}` }; github.pulls.push(pull); return pull; }],
-    ['POST', /^actions\/workflows\/(ci|runtime)\.yml\/dispatches$/, (workflow, body) => { github.started.push({ workflow, ...body, sha: github.refs[body.ref] }); }],
+    ['GET', /^pulls\?state=open&base=main&head=IsogiE:(.+)$/, branch => open(branch)],
+    ['POST', /^pulls$/, (body, token) => {
+      if (token !== 'update') refuse(403, 'GitHub Actions is not permitted to create or approve pull requests.');
+      if (open(body.head).length) refuse(422, `A pull request already exists for IsogiE:${body.head}.`);
+      const pull = { ...body, number: 200 + github.pulls.length, state: 'open', html_url: `https://github.test/pull/${200 + github.pulls.length}` };
+      github.pulls.push(pull); github.tested.push(github.refs[body.head]);
+      return pull;
+    }],
+    ['PATCH', /^pulls\/(\d+)$/, (number, body) => { assert.deepEqual(body, { state: 'closed' }); github.pulls.find(pull => pull.number === Number(number)).state = 'closed'; }],
+    ['POST', /^actions\/workflows\/runtime\.yml\/dispatches$/, body => { github.started.push(body); }],
     ['GET', /^commits\/([a-f0-9]{40})\/check-runs\?per_page=100$/, sha => ({ check_runs: github.checks[sha] || [] })],
     ['PUT', /^pulls\/(\d+)\/merge$/, (number, body) => {
       const pull = github.pulls.find(candidate => candidate.number === Number(number)), head = github.refs[pull.head];
-      if (body.sha !== head || github.commits[head].parents[0] !== github.refs.main || requiredChecks(github.checks[head], head) !== 'success') refuse(405, 'Pull Request is not mergeable');
+      if (pull.state !== 'open' || body.sha !== head || github.commits[head].parents[0] !== github.refs.main) refuse(405, 'Pull Request is not mergeable');
+      if (requiredChecks(github.checks[head], head) !== 'success') refuse(405, '2 of 2 required status checks are expected.');
       github.refs.main = commit(github.commits[head].tree, body.commit_title, [github.refs.main]);
       Object.assign(pull, { state: 'closed', merged: body });
     }],
     ['GET', /^actions\/workflows\/runtime\.yml\/runs\?per_page=30$/, () => ({ workflow_runs: runs })],
   ];
-  github.api = (endpoint, { method = 'GET', body } = {}) => {
-    if (method !== 'GET') github.writes.push(`${method} ${endpoint}`);
+  const client = token => (endpoint, { method = 'GET', body } = {}) => {
+    if (method !== 'GET') (token === 'update' ? github.opened : github.writes).push(`${method} ${endpoint}`);
+    // The update token has the "Pull requests" permission only.
+    if (token === 'update' && !/^repos\/IsogiE\/Brick\/pulls(\/|\?|$)/.test(endpoint)) refuse(403, 'Resource not accessible by personal access token');
+    if (token === 'update' && /\/merge$/.test(endpoint)) refuse(403, 'Resource not accessible by personal access token');
     if (endpoint === `repos/IsogiE/Brick-Releases/releases/tags/${release.tag_name}` && method === 'GET') return release;
     for (const [verb, pattern, handle] of routes) {
       const match = method === verb && endpoint.startsWith('repos/IsogiE/Brick/') && endpoint.slice('repos/IsogiE/Brick/'.length).match(pattern);
-      if (match) return handle(...match.slice(1), body) ?? null;
+      if (match) return handle(...match.slice(1), ...(body === undefined ? [] : [body]), token) ?? null;
     }
     return refuse(404, 'Not Found');
   };
+  github.api = client('actions'); github.open = client('update');
   return github;
 }
 const step = (stage, version) => ({ stage, version, sha256: 'b'.repeat(64), signer: 'A'.repeat(40), run: 'https://github.test/run/1' });
 // Each wait is one turn of the clock: the test decides what GitHub does in it.
-const run = (github, plan, turns = []) => apply(plan, { gh: github.api, wait: async () => { const turn = turns.shift(); assert(turn, 'waited too often'); turn(); } });
-const ciRuns = github => github.started.filter(started => started.workflow === 'ci');
-const builds = github => github.started.filter(started => started.workflow === 'runtime');
+const run = (github, plan, turns = [], open = github.open) => apply(plan, { gh: github.api, open,
+  wait: async () => { const turn = turns.shift(); assert(turn, 'waited too often'); turn(); } });
+const pulls = github => github.pulls.map(pull => [pull.number, pull.merged ? 'merged' : pull.state]);
 
 test('a source update is tested, merged and followed by the runtime build', async () => {
   const github = repository({}), { next } = github, branch = `automatic-webkitgtk-${next}-source`, main = github.refs.main;
@@ -204,9 +228,22 @@ test('a source update is tested, merged and followed by the runtime build', asyn
   assert.deepEqual([pull.title, pull.base, pull.head, pull.state], [`Linux runtime: build WebKitGTK ${next}`, 'main', branch, 'closed']);
   assert.deepEqual([pull.merged.merge_method, pull.merged.commit_title], ['squash', `Linux runtime: build WebKitGTK ${next} (#200)`]);
   assert.deepEqual(github.commits[github.refs.main].parents, [main]);
-  assert.deepEqual(ciRuns(github).map(started => [started.ref, started.inputs, started.sha]), [[branch, { pull_request: '200' }, pull.merged.sha]]);
-  assert.deepEqual(builds(github).map(started => [started.ref, started.inputs]), [['main', { publish: 'true' }]]);
+  assert.deepEqual(github.tested, [pull.merged.sha]);
+  assert.deepEqual(github.started, [{ ref: 'main', inputs: { publish: 'true' } }]);
   assert.equal(github.refs[branch], undefined);
+});
+
+test('the update token opens the pull request and does nothing else', async () => {
+  const github = repository({}), { next } = github, branch = `automatic-webkitgtk-${next}-source`;
+  await run(github, step('source', next), [() => github.finish(github.refs[branch], 'success')]);
+  assert.deepEqual(github.opened, ['POST repos/IsogiE/Brick/pulls']);
+  assert.deepEqual(github.writes.filter(write => /pulls/.test(write)), ['PUT repos/IsogiE/Brick/pulls/200/merge']);
+});
+test('the Actions token cannot stand in for the update token', async () => {
+  const github = repository({}), main = github.refs.main;
+  await assert.rejects(run(github, step('source', github.next), [], github.api), /not permitted to create or approve pull requests/);
+  await assert.rejects(run(github, step('source', github.next), [], null), /The update token is missing/);
+  assert.equal(github.refs.main, main); assert.deepEqual(github.pulls, []);
 });
 
 test('a pin is tested and merged, and starts no build', async () => {
@@ -216,46 +253,48 @@ test('a pin is tested and merged, and starts no build', async () => {
   assert.deepEqual([lock.version, lock.tag, lock.sha256, lock.bytes], [next, release.tag_name, 'd'.repeat(64), 45_000_000]);
   assert.equal(github.file('scripts/check-release-runtime.mjs').split(release.tag_name).length, 3);
   assert.equal(github.pulls[0].merged.commit_title, `Pin WebKitGTK runtime ${next} (#200)`);
-  assert.deepEqual(builds(github), []);
+  assert.deepEqual(github.started, []);
   assert.equal(github.refs[branch], undefined);
 });
 
 test('failed checks stop the update with the pull request left open', async () => {
   const github = repository({}), { next } = github, branch = `automatic-webkitgtk-${next}-source`, main = github.refs.main;
   await assert.rejects(run(github, step('source', next), [() => github.finish(github.refs[branch], 'failure')]), /The checks failed on https:\/\/github\.test\/pull\/200/);
-  assert.equal(github.refs.main, main); assert.equal(github.pulls[0].state, 'open'); assert.deepEqual(builds(github), []);
-  // The next run replaces its own commit on that branch and can then merge.
+  assert.equal(github.refs.main, main); assert.deepEqual(pulls(github), [[200, 'open']]); assert.deepEqual(github.started, []);
+  // The next run cuts the branch again and gives it a new pull request, which can merge.
   await run(github, step('source', next), [() => github.finish(github.refs[branch], 'success')]);
-  assert.equal(github.pulls.length, 1); assert.equal(github.pulls[0].state, 'closed'); assert.equal(builds(github).length, 1);
+  assert.deepEqual(pulls(github), [[200, 'closed'], [201, 'merged']]); assert.equal(github.started.length, 1);
+  assert.match(github.pulls[1].body, /\n\nReplaces #200\.$/); assert.doesNotMatch(github.pulls[0].body, /Replaces/);
 });
 
 test('when main moves during the checks the branch is cut again from the new main', async () => {
   const github = repository({}), { next } = github, branch = `automatic-webkitgtk-${next}-source`;
   await run(github, step('source', next), [() => github.push('another pull request'), () => github.finish(github.refs[branch], 'success')]);
-  assert.equal(ciRuns(github).length, 2); assert.notEqual(ciRuns(github)[0].sha, ciRuns(github)[1].sha);
+  assert.equal(github.tested.length, 2); assert.notEqual(github.tested[0], github.tested[1]);
   assert.equal(github.commits[github.commits[github.refs.main].parents[0]].message, 'another pull request');
-  assert.equal(github.pulls.length, 1); assert.equal(github.pulls[0].merged.sha, ciRuns(github)[1].sha);
+  assert.deepEqual(pulls(github), [[200, 'closed'], [201, 'merged']]); assert.equal(github.pulls[1].merged.sha, github.tested[1]);
 });
 test('when main moves just as the checks pass the branch is cut again as well', async () => {
   const github = repository({}), { next } = github, branch = `automatic-webkitgtk-${next}-source`;
   await run(github, step('source', next), [() => { github.finish(github.refs[branch], 'success'); github.push('another pull request'); },
     () => github.finish(github.refs[branch], 'success')]);
-  assert.equal(ciRuns(github).length, 2); assert.equal(github.pulls[0].merged.sha, ciRuns(github)[1].sha);
+  assert.deepEqual(pulls(github), [[200, 'closed'], [201, 'merged']]); assert.equal(github.pulls[1].merged.sha, github.tested[1]);
 });
 test('a main that keeps moving stops the update after three rounds', async () => {
   const github = repository({}), move = () => github.push('another pull request');
   await assert.rejects(run(github, step('source', github.next), [move, move, move]), /Main changed three times/);
-  assert.equal(github.pulls[0].state, 'open'); assert.deepEqual(builds(github), []);
+  assert.deepEqual(pulls(github), [[200, 'closed'], [201, 'closed'], [202, 'open']]); assert.deepEqual(github.started, []);
 });
 
 test('a branch with someone else\'s commits is left alone', async () => {
   const github = repository({}), { next } = github, branch = `automatic-webkitgtk-${next}-source`;
   await assert.rejects(run(github, step('source', next), [() => github.finish(github.refs[branch], 'failure')]));
-  github.api('repos/IsogiE/Brick/git/refs/heads/' + branch, { method: 'PATCH', body: { force: true,
-    sha: github.api('repos/IsogiE/Brick/git/commits', { method: 'POST', body: { message: 'a fix by hand', tree: github.commits[github.refs[branch]].tree, parents: [github.refs[branch]] } }).sha } });
-  const head = github.refs[branch]; github.writes.length = 0;
+  // A person pushes a commit to the open pull request.
+  github.refs[branch] = github.api('repos/IsogiE/Brick/git/commits', { method: 'POST', body: { message: 'a fix by hand', tree: github.commits[github.refs[branch]].tree, parents: [github.refs[branch]] } }).sha;
+  const head = github.refs[branch]; github.writes.length = 0; github.opened.length = 0;
   await assert.rejects(run(github, step('source', next)), /has changes this update did not make/);
-  assert.equal(github.refs[branch], head); assert.deepEqual(github.writes, []);
+  assert.equal(github.refs[branch], head); assert.deepEqual(github.writes, []); assert.deepEqual(github.opened, []);
+  assert.deepEqual(pulls(github), [[200, 'open']]);
 });
 
 test('the build step starts one build and never a second beside it', async () => {
