@@ -8,8 +8,8 @@ const repository = 'IsogiE/Brick-Releases';
 // A runtime update changes this endpoint together with runtime.lock.json, in
 // one commit (update-runtime.mjs does both). Never construct an outbound
 // request from file contents.
-export const runtimeReleaseTag = 'runtime-webkitgtk-2.54.5-ubuntu24.04-amd64-r1';
-const runtimeReleaseUrl = 'https://api.github.com/repos/IsogiE/Brick-Releases/releases/tags/runtime-webkitgtk-2.54.5-ubuntu24.04-amd64-r1';
+export const runtimeReleaseTag = 'runtime-webkitgtk-2.54.6-ubuntu24.04-amd64-r1';
+const runtimeReleaseUrl = 'https://api.github.com/repos/IsogiE/Brick-Releases/releases/tags/runtime-webkitgtk-2.54.6-ubuntu24.04-amd64-r1';
 export function validateRuntimeLock(lock) {
   assert(lock?.schema === 1 && /^2\.\d+\.\d+$/.test(lock.version || ''), 'Invalid runtime lock');
   assert(lock.distribution === 'ubuntu-24.04' && lock.architecture === 'amd64', 'Unexpected runtime build target');
