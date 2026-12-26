@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { verifyRuntimeRelease } from '../scripts/check-release-runtime.mjs';
-const workflow = 'pkg-config --atleast-version=2.54.5 webkit2gtk-4.1';
+import { readFileSync } from 'node:fs';
+import { runtimeReleaseTag, validateRuntimeLock, verifyRuntimeRelease } from '../scripts/check-release-runtime.mjs';
 function fixture() {
-  const version = '2.54.5', tag = `runtime-webkitgtk-${version}-ubuntu24.04-amd64-r1`;
+  const tag = runtimeReleaseTag, version = tag.match(/^runtime-webkitgtk-(2\.\d+\.\d+)-ubuntu24\.04-amd64-r1$/)[1];
   const fileName = `brick-webkitgtk-${version}-ubuntu24.04-amd64.tar.xz`;
   const lock = { schema: 1, version, distribution: 'ubuntu-24.04', architecture: 'amd64', tag, fileName,
     url: `https://github.com/IsogiE/Brick-Releases/releases/download/${tag}/${fileName}`, sha256: 'a'.repeat(64), bytes: 123,
@@ -13,7 +13,10 @@ function fixture() {
   return {lock, release};
 }
 test('the exact immutable prebuilt runtime passes before compilation', () => {
-  const {lock, release} = fixture(); assert.equal(verifyRuntimeRelease(lock, release, workflow).available, true);
+  const {lock, release} = fixture(); assert.equal(verifyRuntimeRelease(lock, release).available, true);
+});
+test('the committed lock is the runtime this check asks GitHub for', () => {
+  validateRuntimeLock(JSON.parse(readFileSync(new URL('../packaging/linux/runtime.lock.json', import.meta.url), 'utf8')));
 });
 for (const [name, mutate] of [
   ['old runtime version', f => {f.lock.version = '2.52.6';}],
@@ -26,5 +29,5 @@ for (const [name, mutate] of [
   ['wrong architecture', f => {f.lock.architecture = 'arm64';}],
   ['unsafe dependency argument', f => {f.lock.dependencies = ['--allow-unauthenticated'];}],
 ]) test(name + ' blocks expensive build work', () => {
-  const f = fixture(); mutate(f); assert.throws(() => verifyRuntimeRelease(f.lock, f.release, workflow));
+  const f = fixture(); mutate(f); assert.throws(() => verifyRuntimeRelease(f.lock, f.release));
 });

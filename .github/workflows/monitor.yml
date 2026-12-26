@@ -3,8 +3,13 @@ name: Daily monitor
 # Watches the outside world once a day instead of on every pull request:
 # new RustSec advisories for Cargo.lock, a moved or missing pinned Linux
 # runtime, and new WebKitGTK releases or advisories. A failure opens (or
-# comments on) one tracking issue. Release runs the same checks before it
-# builds, so nothing ships while one of these is failing.
+# comments on) one tracking issue, and the first run where everything passes
+# again closes it. Release runs the same checks before it builds, so nothing
+# ships while one of these is failing.
+#
+# A newer WebKitGTK release of the pinned stable series is not a failure here:
+# this workflow starts runtime-update.yml, which applies it. Release still
+# refuses to build until that update is pinned.
 
 on:
   schedule:
@@ -25,6 +30,8 @@ jobs:
     permissions:
       contents: read
       issues: write
+    outputs:
+      update: ${{ steps.webkit.outputs.update }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,7 +51,7 @@ jobs:
       - name: Check for WebKitGTK releases and advisories
         id: webkit
         continue-on-error: true
-        run: node scripts/check-security-runtimes.mjs
+        run: node scripts/check-security-runtimes.mjs --automatic-updates
 
       - name: Check Rust security advisories
         id: advisories
@@ -67,14 +74,29 @@ jobs:
           ADVISORIES: ${{ steps.advisories.outcome }}
         run: |
           set -euo pipefail
-          title='Daily monitor: dependency or runtime update needed'
-          body="$(printf 'Pinned Linux runtime: %s\nWebKitGTK releases and advisories: %s\nRust advisories: %s\n\nRun: %s/%s/actions/runs/%s\n\nReleases are blocked until this passes.' \
+          bash scripts/tracking-issue.sh report "$(printf 'Pinned Linux runtime: %s\nWebKitGTK releases and advisories: %s\nRust advisories: %s\n\nRun: %s/%s/actions/runs/%s\n\nReleases are blocked until this passes.' \
             "$RUNTIME" "$WEBKIT" "$ADVISORIES" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")"
-          number="$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
-            --jq "map(select(.title == \"$title\")) | .[0].number // empty")"
-          if [[ -n "$number" ]]; then
-            gh api "repos/$GITHUB_REPOSITORY/issues/$number/comments" -f body="$body" > /dev/null
-          else
-            gh api "repos/$GITHUB_REPOSITORY/issues" -f title="$title" -f body="$body" > /dev/null
-          fi
           exit 1
+
+      - name: Close the tracking issue once everything passes
+        if: steps.runtime.outcome == 'success' && steps.webkit.outcome == 'success' && steps.advisories.outcome == 'success' && steps.webkit.outputs.update == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/tracking-issue.sh resolve "Every daily monitor check passes again. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+  # Kept apart from the checks above so that only this job's token can start a
+  # workflow. runtime-update.yml reads the state again and decides what to do.
+  update:
+    name: Start the WebKitGTK update
+    needs: monitor
+    if: ${{ !cancelled() && needs.monitor.outputs.update != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start runtime-update.yml on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/runtime-update.yml/dispatches" -f ref=main

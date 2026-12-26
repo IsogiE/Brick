@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { checkRuntimeMetadata, readBoundedMetadata } from '../scripts/check-security-runtimes.mjs';
 const advisory = 'Reviewed advisory fixture';
 const fixture = () => ({
-  workflow: 'pkg-config --atleast-version=2.52.6 webkit2gtk-4.1',
+  minimum: '2.52.6',
   releases: 'webkitgtk-2.52.6.tar.xz webkitgtk-2.54.0.tar.xz webkitgtk-2.55.1.tar.xz',
   advisory, advisories: 'WSA-2026-0004 WSA-2026-0005', now: Date.parse('2026-09-19T12:00:00Z'),
   review: { schema: 1, minimumVersion: '2.52.6', upstreamVersion: '2.54.0',
@@ -13,7 +13,7 @@ const fixture = () => ({
     reason: 'The tested distribution runtime includes all fixes in the reviewed advisory.' },
 });
 test('latest installed stable runtime needs no deferral', () => {
-  const f=fixture(); f.workflow='pkg-config --atleast-version=2.54.0 webkit2gtk-4.1'; f.review=null;
+  const f=fixture(); f.minimum='2.54.0'; f.review=null;
   assert.equal(checkRuntimeMetadata(f).deferred,false);
 });
 test('review accepts only the exact first feature release within its window', () => {
@@ -23,7 +23,7 @@ for (const version of ['2.54.1','2.56.0','2.52.7']) test(`unreviewed release ${v
   const f=fixture(); f.releases+=` webkitgtk-${version}.tar.xz`; assert.throws(()=>checkRuntimeMetadata(f));
 });
 for (const mutation of [
-  f=>{f.review=null;}, f=>{f.workflow='pkg-config --atleast-version=2.52.5 webkit2gtk-4.1';},
+  f=>{f.review=null;}, f=>{f.minimum='2.52.5';},
   f=>{f.releases='malformed';}, f=>{f.advisories='malformed';}, f=>{f.advisories+=' WSA-2026-0006';},
   f=>{f.advisory+=' changed';}, f=>{f.review.advisorySha256='';}, f=>{f.now=Date.parse(f.review.expiresAt);},
   f=>{f.now=Date.parse(f.review.reviewedAt)-1;}, f=>{f.review.expiresAt='2026-09-27T00:00:00Z';},

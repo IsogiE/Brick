@@ -1,0 +1,25 @@
+WebKitGTK release signing keys
+
+security/webkitgtk-release-keys.asc holds the OpenPGP keys that WebKitGTK
+releases are signed with. scripts/update-runtime.mjs accepts a new source
+tarball only if gpgv verifies its detached signature
+(https://webkitgtk.org/releases/webkitgtk-<version>.tar.xz.asc) against these
+keys, the way Debian's uscan verifies the same tarballs for its webkit2gtk
+package (debian/watch with pgpsigurlmangle, debian/upstream/signing-key.asc).
+
+The file is Debian's debian/upstream/signing-key.asc, byte for byte, from
+webkit2gtk 2.54.3-1ubuntu2 (webkit2gtk_2.54.3-1ubuntu2.debian.tar.xz, SHA-256
+c1de8ac453c0079b182557da5d524bbd73c105b1308cff824e80c424a54f60ae).
+SHA-256 of the key file:
+3fa51629a9a480169d959b74dd6a07bc5a9fc6f60cda623f7f720b0fdd21a5da
+
+It contains the two keys listed on https://webkitgtk.org/verifying.html:
+
+  013A 0127 AC9C 65B3 4FFA  6252 6C10 09B6 9397 5393  Carlos Garcia Campos
+  5AA3 BC33 4FD7 E336 9E7C  77B2 91C5 59DB E4C9 123B  Adrian Perez de Castro
+
+tests/update-runtime.test.mjs checks that the file holds exactly these two
+keys. When upstream signs a release with a key that is not in the file, the
+automatic update stops at the signature check. Compare the new fingerprint with
+https://webkitgtk.org/verifying.html before replacing the file, and update the
+test in the same pull request.

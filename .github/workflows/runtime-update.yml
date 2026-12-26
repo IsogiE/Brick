@@ -1,0 +1,107 @@
+name: WebKitGTK update
+
+# Moves the Linux runtime to a new WebKitGTK maintenance release without a
+# person (scripts/update-runtime.mjs): a pull request that points the runtime
+# build at the release, the Linux runtime build, then a pull request that pins
+# the published runtime. The daily monitor starts this when upstream has a
+# newer release of the pinned stable series, and the Linux runtime workflow
+# starts it again once a runtime is published. A new feature series (2.56.0
+# after 2.54.x) is not applied here; the daily monitor reports it as before.
+#
+# Both pull requests are merged only after the required Linux and Windows
+# checks pass. GitHub starts no workflows for a push made with the Actions
+# token, so a merge made here does not run Release and never publishes a Brick
+# version. This workflow needs "Allow GitHub Actions to create and approve pull
+# requests" in the repository's Actions settings.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Only report the next step; change nothing'
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: runtime-update
+  cancel-in-progress: false
+
+jobs:
+  # Reads upstream's release index and, when there is something to do,
+  # downloads that release and verifies its OpenPGP signature. This job handles
+  # downloaded files, so its token cannot write.
+  plan:
+    name: Find the next step
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      stage: ${{ steps.plan.outputs.stage }}
+      version: ${{ steps.plan.outputs.version }}
+      sha256: ${{ steps.plan.outputs.sha256 }}
+      signer: ${{ steps.plan.outputs.signer }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 22.23.2
+          package-manager-cache: false
+      - name: Compare main with upstream and verify the release signature
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/update-runtime.mjs plan
+
+  apply:
+    name: Apply it
+    needs: plan
+    if: needs.plan.outputs.stage != 'none' && !inputs.dry_run
+    runs-on: ubuntu-24.04
+    # Up to three rounds of the required checks when main keeps moving.
+    timeout-minutes: 300
+    permissions:
+      contents: write       # the update branch and the merge
+      pull-requests: write  # the pull request
+      actions: write        # start CI on the branch, and the runtime build
+      checks: read          # the Linux and Windows results
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 22.23.2
+          package-manager-cache: false
+      - name: Open, test and merge the pull request, or start the runtime build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGE: ${{ needs.plan.outputs.stage }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          SHA256: ${{ needs.plan.outputs.sha256 }}
+          SIGNER: ${{ needs.plan.outputs.signer }}
+        run: node scripts/update-runtime.mjs apply
+
+  report:
+    name: Report a failed update
+    needs: [plan, apply]
+    if: ${{ failure() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report to the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/tracking-issue.sh report "The automatic WebKitGTK update failed and has stopped. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

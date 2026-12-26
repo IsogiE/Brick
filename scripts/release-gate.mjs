@@ -4,7 +4,7 @@
 // requires an up-to-date branch, so a merge does not change the tree.
 export const SOURCE_REPO = 'IsogiE/Brick';
 export const REQUIRED_CHECKS = ['Linux', 'Windows'];
-const GITHUB_ACTIONS_APP = 15368;
+export const GITHUB_ACTIONS_APP = 15368;
 const sha = /^[a-f0-9]{40}$/;
 
 export function checkTestedMerge({ commit, commitTree, pulls, headTree, checks }) {

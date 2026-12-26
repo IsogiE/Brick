@@ -18,6 +18,12 @@ on:
         description: 'Also build the unsigned Windows release exe and native test binaries'
         type: boolean
         default: false
+      # GitHub starts no pull request run for a pull request opened with the
+      # Actions token, so runtime-update.yml starts this workflow on its branch.
+      pull_request:
+        description: 'Pull request whose head this run tests (set by the WebKitGTK update)'
+        type: string
+        default: ''
 
 permissions: {}
 
@@ -48,7 +54,7 @@ jobs:
         id: deps
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pull_request }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
@@ -56,7 +62,9 @@ jobs:
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [[ -z "$PR_NUMBER" ]]; then
+          # A manual run counts as a pull request only for that pull request's head.
+          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]] || { [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] \
+              && [[ "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha)" != "$GITHUB_SHA" ]]; }; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
