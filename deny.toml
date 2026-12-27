@@ -10,4 +10,11 @@ ignore = [
   { id = "RUSTSEC-2026-0370", reason = "Maintenance-only: zvariant was merged into zbus 6; current accessibility/tray dependencies still require zbus 5 and zvariant 5." },
   { id = "RUSTSEC-2026-0371", reason = "Maintenance-only: zbus_names was merged into zbus 6; current accessibility dependencies still require zbus_names 4." },
   { id = "RUSTSEC-2026-0372", reason = "Maintenance-only: zvariant_derive was merged into zbus 6; it remains required by the upstream zvariant 5 dependency." },
+  # A vulnerability, not a maintenance notice: a peer on the same bus can send
+  # one message that cuts the program off from D-Bus (local denial of service).
+  # Fixed only in zbus 6.9.0. The newest accesskit_unix (0.24.2) and atspi (0.30.0)
+  # still require zbus 5 (AccessKit/accesskit#927, odilia-app/atspi#391), so no
+  # release of Brick's dependencies can leave zbus 5 yet. Remove this entry as
+  # soon as they can.
+  { id = "RUSTSEC-2026-0724", reason = "No fixed zbus 5 exists and accesskit_unix and atspi still require zbus 5. Local denial of service per the advisory (CVSS AV:L, availability only)." },
 ]
